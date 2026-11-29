@@ -1,0 +1,5 @@
+.DS_Store
+__pycache__/
+app/build/
+app/AgentAsk.xcodeproj/
+app/Sources/AgentAsk/Info.plist

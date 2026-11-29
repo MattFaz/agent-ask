@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""ask: send one question to the agent-ask queue and wait for the human's answer.
+
+Exit codes: 0 answered (answer on stdout), 1 error, 2 cancelled or dismissed, 3 timed out (id on stdout).
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE = os.environ.get("AGENT_ASK_URL", f"http://127.0.0.1:{os.environ.get('AGENT_ASK_PORT', '7317')}")
+POLL = 50  # seconds per long-poll request, kept under any 60 s HTTP timeout
+
+
+def call(method: str, path: str, data: dict | None = None, timeout: float = 10) -> dict:
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers={"Content-Type": "application/json"})
+    deadline = time.time() + 15
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            sys.exit(f"ask: server said {e.code}: {e.read().decode(errors='replace')}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            if time.time() > deadline:
+                sys.exit(f"ask: cannot reach the agent-ask server at {BASE} ({e}). Is it running?")
+            time.sleep(1)
+
+
+def wait_for(qid: str, timeout: float | None) -> None:
+    end = time.time() + timeout if timeout else None
+    while True:
+        wait = POLL if end is None else max(0, min(POLL, int(end - time.time())))
+        q = call("GET", f"/questions/{qid}?wait={wait}", timeout=wait + 10)
+        if q["status"] == "answered":
+            print(q["answer"])
+            sys.exit(0)
+        if q["status"] == "cancelled":
+            print(f"ask: question {qid} was cancelled or dismissed without an answer", file=sys.stderr)
+            sys.exit(2)
+        if end is not None and time.time() >= end:
+            print(qid)
+            print(f"ask: no answer yet. Run `ask --wait {qid}` to keep waiting.", file=sys.stderr)
+            sys.exit(3)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="ask", description="Ask the human one question and wait for the answer.")
+    p.add_argument("body", nargs="?", help="markdown body. If omitted, read from stdin.")
+    p.add_argument("-t", "--title", help="one-line question (required when asking)")
+    p.add_argument("-f", "--from", dest="source", help="who is asking, e.g. 'nexus/billing-agent'")
+    p.add_argument("-c", "--choice", action="append", default=[], help="a quick-answer button. Repeat for more.")
+    p.add_argument("--re", help="id of an earlier question this one follows up")
+    p.add_argument("--no-wait", action="store_true", help="print the new id and exit at once")
+    p.add_argument("--timeout", type=float, help="give up after this many seconds (exit 3)")
+    p.add_argument("--wait", metavar="ID", help="wait for the answer to an existing question")
+    p.add_argument("--cancel", metavar="ID", help="withdraw a question you no longer need answered")
+    a = p.parse_args()
+
+    if a.cancel:
+        call("POST", f"/questions/{a.cancel}/cancel")
+        print(f"cancelled {a.cancel}")
+        return
+    if a.wait:
+        wait_for(a.wait, a.timeout)
+    if not a.title:
+        p.error("--title is required when asking a question")
+
+    body = a.body if a.body is not None else ("" if sys.stdin.isatty() else sys.stdin.read())
+    source = a.source or os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
+    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re})
+    if a.no_wait:
+        print(q["id"])
+        return
+    print(f"ask: waiting for answer to {q['id']}", file=sys.stderr)
+    wait_for(q["id"], a.timeout)
+
+
+if __name__ == "__main__":
+    main()

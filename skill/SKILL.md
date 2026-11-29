@@ -1,0 +1,64 @@
+---
+name: agent-ask
+description: Ask the human a question and wait for the answer through the agent-ask queue. If you need a decision, an approval, or missing information from the user before you can continue, use this skill. It is for agents under nexus and for subagents that cannot talk to the user directly. Use it instead of a chat message with numbered questions.
+---
+
+# agent-ask
+
+The `ask` command puts one question in the user's queue. The user sees it in the Agent Ask menu bar app, reads it with markdown formatting, and answers it. `ask` then prints the answer to stdout. Each question has its own id, so answers never get mixed up between questions or agents.
+
+## Rules
+
+- Ask one decision per call. If you have three questions, run `ask` three times. Never put a numbered list of separate questions in one body.
+- Put the question in `--title` as one short line that ends with a question mark.
+- Put the context in the body as markdown. The user switches between many agents, so state what you are working on, why you are blocked, and what you will do with each answer.
+- If the answer is one of a few options, give a `--choice` button for each. The user can still type a free answer, so handle text that matches no choice.
+- Set `--from` to a name that identifies you, for example `nexus/billing-refactor` or `orchestrator/api-tests`.
+- If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
+- If the question stops mattering, withdraw it with `ask --cancel <id>`.
+- Do not ask about things you can find out yourself from the code, the docs, or a command.
+
+## How to wait
+
+`ask` blocks until the user answers, and that can take minutes or hours.
+
+In Claude Code, run `ask` with `run_in_background: true` on the Bash tool. When the command exits, Claude Code wakes you, and the answer is in the command output. Do not run it in the foreground, because the Bash tool times out after 2 to 10 minutes. Continue with work that does not depend on the answer while you wait.
+
+In other agent tools, use `--timeout 300`. If it exits with code 3, run `ask --wait <id> --timeout 300` again.
+
+To ask several questions at once, use `--no-wait` for each to get the ids, then run `ask --wait <id>` for each id in the background.
+
+## Examples
+
+A question with choices:
+
+```bash
+ask --from "nexus/billing-refactor" \
+    --title "Should the cache use Redis or Postgres?" \
+    --choice "Redis" --choice "Postgres" <<'EOF'
+## Context
+I am adding a cache for exchange rates in `billing/rates.py`.
+
+- **Redis**: faster, but adds a new service to `docker-compose.yml`.
+- **Postgres**: no new service, about 5 ms slower per lookup.
+
+I will start the migration as soon as you pick one.
+EOF
+```
+
+A free-text question that follows up an earlier one:
+
+```bash
+ask --from "nexus/billing-refactor" --re 3fa9c2d1 \
+    --title "What TTL should the rate cache use?" \
+    "The rates API updates every 15 minutes. I suggest 10 minutes."
+```
+
+## Exit codes
+
+| Code | Meaning | What you do |
+|-|-|-|
+| 0 | The user answered. The answer is on stdout. | Act on it. |
+| 1 | Error, for example the server is not running. The message is on stderr. | Tell the user that agent-ask is down, then stop or ask in chat. |
+| 2 | The user dismissed the question, or someone cancelled it. | Do not ask the same question again. Choose the safe default or stop. |
+| 3 | `--timeout` ran out. The id is on stdout. | Run `ask --wait <id>` to keep waiting. |
