@@ -2,4 +2,4 @@
 __pycache__/
 app/build/
 app/AgentAsk.xcodeproj/
-app/Sources/AgentAsk/Info.plist
+app/Sources/*/Info.plist

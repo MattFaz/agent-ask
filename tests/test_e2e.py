@@ -89,6 +89,50 @@ class E2E(unittest.TestCase):
         self.assertEqual(self.ask("--cancel", qid).returncode, 0)
         self.assertEqual(self.ask("--wait", qid).returncode, 2)
 
+    def test_updates_timeline(self):
+        r = self.ask("-u", "Started the import", "-f", "bot-a", stdin="Working on **#1**")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue(r.stdout.startswith("posted update "))
+        self.ask("-u", "Merged PR", "-f", "bot-b", "")
+        with urllib.request.urlopen(BASE + "/updates") as resp:
+            titles = [u["title"] for u in json.load(resp)]
+        self.assertEqual(titles[:2], ["Merged PR", "Started the import"])  # newest first
+        with urllib.request.urlopen(BASE + "/updates?source=bot-a") as resp:
+            only_a = json.load(resp)
+        self.assertEqual([(u["source"], u["body"]) for u in only_a], [("bot-a", "Working on **#1**")])
+        self.assertEqual(post("/updates", {"source": "x", "title": ""})[0], 422)
+
+    def test_lan_needs_pairing_code(self):
+        ip = subprocess.run(["ipconfig", "getifaddr", "en0"], capture_output=True, text=True).stdout.strip()
+        if not ip:
+            self.skipTest("no LAN address on en0")
+        with urllib.request.urlopen(BASE + "/pairing") as r:
+            pairing = json.load(r)
+        self.assertRegex(pairing["code"], r"^\d{6}$")
+        lan = f"http://{ip}:{PORT}/questions"
+
+        def get(code):
+            req = urllib.request.Request(lan, headers={"X-Agent-Ask-Code": code} if code else {})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                e.close()
+                return e.code
+
+        self.assertEqual(get(None), 401)
+        self.assertEqual(get("000000" if pairing["code"] != "000000" else "111111"), 401)
+        self.assertEqual(get(pairing["code"]), 200)
+        req = urllib.request.Request(f"http://{ip}:{PORT}/pairing", headers={"X-Agent-Ask-Code": pairing["code"]})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(cm.exception.code, 403)  # the code is never handed out over the LAN
+        cm.exception.close()
+        wrong = "000000" if pairing["code"] != "000000" else "111111"
+        statuses = [get(wrong) for _ in range(21)]
+        self.assertEqual((statuses[19], statuses[20]), (401, 429))  # 20 wrong codes, then locked out
+        self.assertEqual(get(pairing["code"]), 429)  # even the right code waits out the lockout
+
     def test_validation(self):
         self.assertEqual(post("/questions", {"source": "x", "title": ""})[0], 422)
         self.assertEqual(self.ask("body-only").returncode, 2)  # argparse error: --title required

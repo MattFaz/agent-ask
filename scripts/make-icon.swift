@@ -3,14 +3,15 @@
 // Shapes are drawn by hand (no SF Symbols or fonts), so the icon has no third-party license terms.
 import AppKit
 
-let out = URL(fileURLWithPath: "app/Sources/AgentAsk/Assets.xcassets/AppIcon.appiconset")
+let out = URL(fileURLWithPath: "app/Sources/Shared/Assets.xcassets/AppIcon.appiconset")
 
 func color(_ hex: UInt32) -> CGColor {
     CGColor(red: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255,
             blue: CGFloat(hex & 0xff) / 255, alpha: 1)
 }
 
-func drawIcon() -> NSBitmapImageRep {
+/// fullBleed draws the iOS variant: an opaque square with no margin or shadow, because iOS adds its own mask.
+func drawIcon(fullBleed: Bool = false) -> NSBitmapImageRep {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024, bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
                                bytesPerRow: 0, bitsPerPixel: 0)!
@@ -18,11 +19,21 @@ func drawIcon() -> NSBitmapImageRep {
     let ctx = NSGraphicsContext.current!.cgContext
     let dark = color(0x3A3FD9)
 
+    if fullBleed {
+        // Scale the 824 pt macOS tile up to fill the whole canvas.
+        let s = 1024.0 / 824.0
+        ctx.translateBy(x: -100 * s, y: -100 * s)
+        ctx.scaleBy(x: s, y: s)
+    }
+
     // Rounded tile on the standard macOS icon grid: 824 pt inside a 1024 pt canvas.
+    let radius: CGFloat = fullBleed ? 0 : 185
     let tile = CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
-                      cornerWidth: 185, cornerHeight: 185, transform: nil)
+                      cornerWidth: radius, cornerHeight: radius, transform: nil)
     ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 28, color: CGColor(gray: 0, alpha: 0.35))
+    if !fullBleed {
+        ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 28, color: CGColor(gray: 0, alpha: 0.35))
+    }
     ctx.addPath(tile)
     ctx.setFillColor(dark)
     ctx.fillPath()
@@ -84,6 +95,8 @@ for pt in [16, 32, 128, 256, 512] {
         images.append(["idiom": "mac", "size": "\(pt)x\(pt)", "scale": "\(scale)x", "filename": name])
     }
 }
+try resized(drawIcon(fullBleed: true), 1024).write(to: out.appendingPathComponent("icon_ios_1024.png"))
+images.append(["idiom": "universal", "platform": "ios", "size": "1024x1024", "filename": "icon_ios_1024.png"])
 let contents: [String: Any] = ["images": images, "info": ["author": "xcode", "version": 1]]
 try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted, .sortedKeys])
     .write(to: out.appendingPathComponent("Contents.json"))

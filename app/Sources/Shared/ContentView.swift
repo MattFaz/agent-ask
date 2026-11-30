@@ -4,14 +4,19 @@ import Textual
 struct ContentView: View {
     @Environment(Store.self) private var store
     @Environment(\.openWindow) private var openWindow
+    @State private var showSettings = false
 
     var body: some View {
         @Bindable var store = store
         NavigationSplitView {
             VStack(spacing: 0) {
+                #if os(iOS)
+                banner  // on iPhone a top inset would sit under the navigation bar buttons
+                #endif
                 Picker("View", selection: $store.tab) {
                     Text("Pending (\(store.pending.count))").tag(Tab.pending)
                     Text("History").tag(Tab.history)
+                    Text("Updates").tag(Tab.updates)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -20,6 +25,8 @@ struct ContentView: View {
                     QuestionList(questions: store.pending.filter { $0.matches(store.search) },
                                  selection: $store.selection, empty: "No questions",
                                  emptyDetail: "Agents have nothing to ask right now.")
+                } else if store.tab == .updates {
+                    SourceList(updates: store.updates, selection: $store.updateSource)
                 } else {
                     QuestionList(questions: store.history.filter { $0.matches(store.search) },
                                  selection: $store.historySelection, empty: "No history",
@@ -27,25 +34,47 @@ struct ContentView: View {
                 }
             }
             .navigationSplitViewColumnWidth(min: 240, ideal: 300)
+            #if os(iOS)
+            .navigationTitle("Agent Ask")
+            .toolbar {
+                Button("Settings", systemImage: "gearshape") { showSettings = true }
+                    .accessibilityIdentifier("settings.open")
+            }
+            #endif
         } detail: {
             if store.tab == .pending, let q = store.selected {
                 QuestionView(q: q).id(q.id)
             } else if store.tab == .history, let q = store.selectedHistory {
                 HistoryView(q: q).id(q.id)
+            } else if store.tab == .updates {
+                UpdatesFeed(updates: store.updates.filter {
+                    (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
+                }, showSource: store.updateSource.isEmpty)
             } else {
                 ContentUnavailableView("Select a question", systemImage: "questionmark.bubble")
             }
         }
         .searchable(text: $store.search, placement: .sidebar, prompt: "Search")
         .onChange(of: store.tab) { Task { await store.refresh() } }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if !store.serverUp {
-                Banner(text: "Cannot reach the agent-ask server at \(store.baseURL.absoluteString). Is it running?")
-            } else if let err = store.lastError {
-                Banner(text: err)
-            }
-        }
+        #if os(macOS)
+        .safeAreaInset(edge: .top, spacing: 0) { banner }
         .onAppear { store.openMain = { openWindow(id: "main") } }
+        #else
+        .onAppear { if store.baseURL == nil { showSettings = true } }
+        .sheet(isPresented: $showSettings) { SettingsView() }
+        #endif
+    }
+}
+
+extension ContentView {
+    @ViewBuilder var banner: some View {
+        if store.baseURL == nil {
+            Banner(text: "Set the server address and pairing code in Settings.")
+        } else if !store.serverUp {
+            Banner(text: "Cannot reach \(store.serverURL): \(store.connectionError ?? "no response")")
+        } else if let err = store.lastError {
+            Banner(text: err)
+        }
     }
 }
 
@@ -76,6 +105,112 @@ struct QuestionList: View {
                 ContentUnavailableView(empty, systemImage: "checkmark.circle", description: Text(emptyDetail))
             }
         }
+    }
+}
+
+/// Sidebar for the Updates tab: "All agents", then one row per source, most recent first.
+struct SourceList: View {
+    let updates: [Update]
+    @Binding var selection: String
+
+    var body: some View {
+        // updates arrive newest first, so the first one seen per source is its latest
+        var latest: [String: Date] = [:]
+        var counts: [String: Int] = [:]
+        for u in updates {
+            if latest[u.source] == nil { latest[u.source] = u.created }
+            counts[u.source, default: 0] += 1
+        }
+        let sources = latest.keys.sorted { latest[$0]! > latest[$1]! }
+        return List(selection: Binding(get: { selection }, set: { selection = $0 ?? "" })) {
+            row("All agents", count: updates.count, last: updates.first?.created).tag("")
+            ForEach(sources, id: \.self) { s in
+                row(s, count: counts[s] ?? 0, last: latest[s]).tag(s)
+            }
+        }
+    }
+
+    private func row(_ name: String, count: Int, last: Date?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(name).lineLimit(1)
+            HStack(spacing: 4) {
+                Text("\(count) update\(count == 1 ? "" : "s")")
+                if let last {
+                    Text("·")
+                    Text(last, style: .relative)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// The timeline: updates grouped by day, newest first.
+struct UpdatesFeed: View {
+    let updates: [Update]
+    let showSource: Bool
+
+    var body: some View {
+        let days = Dictionary(grouping: updates) { Calendar.current.startOfDay(for: $0.created) }
+        let order = days.keys.sorted(by: >)
+        if updates.isEmpty {
+            ContentUnavailableView("No updates", systemImage: "list.bullet.rectangle",
+                                   description: Text("Agents post updates with ask --update."))
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
+                    ForEach(order, id: \.self) { day in
+                        Section {
+                            ForEach(days[day]!) { u in
+                                UpdateRow(u: u, showSource: showSource)
+                                Divider().padding(.leading, 40)
+                            }
+                        } header: {
+                            Text(dayTitle(day))
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 6)
+                                .background(.bar)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func dayTitle(_ day: Date) -> String {
+        if Calendar.current.isDateInToday(day) { return "Today" }
+        if Calendar.current.isDateInYesterday(day) { return "Yesterday" }
+        return day.formatted(.dateTime.weekday(.wide).month().day())
+    }
+}
+
+struct UpdateRow: View {
+    let u: Update
+    let showSource: Bool
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 6)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(u.title).font(.body.weight(.semibold)).textSelection(.enabled)
+                    Spacer()
+                    Text(u.created, format: .dateTime.hour().minute())
+                        .font(.caption).foregroundStyle(.secondary)
+                        .help(u.created.formatted(date: .complete, time: .standard))
+                }
+                if showSource {
+                    Text(u.source).font(.caption).foregroundStyle(.secondary)
+                }
+                if !u.body.isEmpty { Markdown(text: u.body) }
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
     }
 }
 
@@ -220,7 +355,9 @@ struct QuestionView: View {
             }
             .padding(12)
         }
-        .onAppear { replyFocused = q.choices.isEmpty }
+        #if os(macOS)
+        .onAppear { replyFocused = q.choices.isEmpty }  // on iPhone the keyboard would cover the question
+        #endif
     }
 
     private func send(_ text: String) {

@@ -52,6 +52,17 @@ struct MenuContent: View {
             Text("No pending questions")
         }
         Divider()
+        if let p = store.pairing {
+            if p.lan, let url = p.urls.first {
+                Text("iPhone: \(url)")
+                Text("Pairing code: \(p.code)")
+                Button("Copy iPhone Address") { copy(url) }
+                Button("Copy Pairing Code") { copy(p.code) }
+            } else {
+                Text("LAN access is off")
+            }
+            Divider()
+        }
         Button("Open Agent Ask") { open(nil) }.keyboardShortcut("o")
         Toggle("Open at Login", isOn: $atLogin)
             .onChange(of: atLogin) { _, on in
@@ -62,6 +73,11 @@ struct MenuContent: View {
                 }
             }
         Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private func open(_ id: String?) {

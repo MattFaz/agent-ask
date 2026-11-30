@@ -10,14 +10,21 @@ import json
 import os
 import secrets
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, model_validator
 
 DB_PATH = Path(os.environ.get("AGENT_ASK_DB", "~/.agent-ask/asks.db")).expanduser()
 PORT = int(os.environ.get("AGENT_ASK_PORT", "7317"))
+HOST = os.environ.get("AGENT_ASK_HOST", "0.0.0.0")  # 127.0.0.1 turns off LAN access
+CODE_PATH = DB_PATH.parent / "pairing-code"
+LOCAL_CLIENTS = {"127.0.0.1", "::1"}
+MAX_FAILURES = 20  # wrong codes per client IP before it is locked out
+LOCKOUT_SECONDS = 600
 MAX_WAIT = 120  # seconds one long-poll request can hold open
 
 app = FastAPI(title="agent-ask")
@@ -50,12 +57,71 @@ def init_db() -> None:
             )"""
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON questions(status, created_at)")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS updates (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_updates ON updates(created_at)")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
         if "recommended" not in cols:  # databases created before recommendations existed
             conn.execute("ALTER TABLE questions ADD COLUMN recommended TEXT")
 
 
 init_db()
+
+
+def pairing_code() -> str:
+    if not CODE_PATH.exists():
+        CODE_PATH.write_text(f"{secrets.randbelow(10**6):06d}")
+        CODE_PATH.chmod(0o600)
+    return CODE_PATH.read_text().strip()
+
+
+CODE = pairing_code()
+failures: dict[str, tuple[int, float]] = {}  # client IP -> (wrong codes, time of first one)
+
+
+@app.middleware("http")
+async def require_code_off_this_mac(request: Request, call_next):
+    ip = request.client.host if request.client else ""
+    if ip in LOCAL_CLIENTS:
+        return await call_next(request)
+    count, since = failures.get(ip, (0, time.time()))
+    if time.time() - since > LOCKOUT_SECONDS:
+        count, since = 0, time.time()
+    if count >= MAX_FAILURES:
+        return JSONResponse({"detail": "too many wrong pairing codes, try again later"}, status_code=429)
+    if not secrets.compare_digest(request.headers.get("x-agent-ask-code", ""), CODE):
+        failures[ip] = (count + 1, since)
+        return JSONResponse({"detail": "wrong or missing pairing code"}, status_code=401)
+    failures.pop(ip, None)
+    return await call_next(request)
+
+
+def sh(*cmd: str) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=2).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+@app.get("/pairing")
+def pairing(request: Request) -> dict:
+    """What a phone needs to connect. Only answers on this Mac, so the code never leaves it this way."""
+    if request.client is None or request.client.host not in LOCAL_CLIENTS:
+        raise HTTPException(403, "pairing details are only available on this Mac")
+    urls = []
+    if HOST != "127.0.0.1":
+        if name := sh("scutil", "--get", "LocalHostName"):
+            urls.append(f"http://{name}.local:{PORT}")
+        if ip := sh("ipconfig", "getifaddr", "en0"):
+            urls.append(f"http://{ip}:{PORT}")
+    return {"code": CODE, "lan": HOST != "127.0.0.1", "urls": urls}
 
 
 class NewQuestion(BaseModel):
@@ -71,6 +137,12 @@ class NewQuestion(BaseModel):
         if self.recommended is not None and self.recommended not in self.choices:
             raise ValueError("recommended must be one of the choices")
         return self
+
+
+class NewUpdate(BaseModel):
+    source: str = Field(min_length=1, max_length=200)
+    title: str = Field(min_length=1, max_length=300)
+    body: str = Field(default="", max_length=200_000)
 
 
 class Answer(BaseModel):
@@ -159,7 +231,33 @@ def cancel(qid: str) -> dict:
     return close(qid, "cancelled", None)
 
 
+@app.post("/updates", status_code=201)
+def create_update(u: NewUpdate) -> dict:
+    uid = secrets.token_hex(4)
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO updates (id, source, title, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (uid, u.source, u.title, u.body, time.time()),
+        )
+        return dict(conn.execute("SELECT * FROM updates WHERE id = ?", (uid,)).fetchone())
+
+
+@app.get("/updates")
+def list_updates(
+    source: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> list[dict]:
+    sql, args = "SELECT * FROM updates", []
+    if source:
+        sql += " WHERE source = ?"
+        args.append(source)
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    args.append(limit)
+    with db() as conn:
+        return [dict(r) for r in conn.execute(sql, args)]
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")

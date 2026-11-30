@@ -1,6 +1,6 @@
 ---
 name: agent-ask
-description: Ask the human a question and wait for the answer through the agent-ask queue. If you need a decision, an approval, or missing information from the user before you can continue, use this skill. It is for agents under nexus and for subagents that cannot talk to the user directly. Use it instead of a chat message with numbered questions.
+description: Ask the human a question and wait for the answer through the agent-ask queue, or post a status update to the user's timeline. If you need a decision, an approval, or missing information from the user before you can continue, use this skill. It is for agents run by an orchestrator and for subagents that cannot talk to the user directly. Use it instead of a chat message with numbered questions. Also use it to report progress with `ask --update`.
 ---
 
 # agent-ask
@@ -16,7 +16,7 @@ If you recommend one of the choices, always add `--recommend "<choice>"` to the 
 - Put the context in the body as markdown. The user switches between many agents, so state what you are working on, why you are blocked, and what you will do with each answer.
 - If the answer is one of a few options, give a `--choice` button for each. The user can still type a free answer, so handle text that matches no choice.
 - If you have a preferred option, you must pass it with `--recommend`. A recommendation in the body text alone is not enough, because the app highlights only the `--recommend` choice with a star. The value must exactly match one of the `--choice` values. Explain the reason in the body.
-- Set `--from` to a name that identifies you, for example `nexus/billing-refactor` or `orchestrator/api-tests`.
+- Set `--from` to a name that identifies you, for example `orchestrator/billing-refactor` or `orchestrator/api-tests`.
 - If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
 - If the question stops mattering, withdraw it with `ask --cancel <id>`.
 - Do not ask about things you can find out yourself from the code, the docs, or a command.
@@ -31,12 +31,37 @@ In other agent tools, use `--timeout 300`. If it exits with code 3, run `ask --w
 
 To ask several questions at once, use `--no-wait` for each to get the ids, then run `ask --wait <id>` for each id in the background.
 
+## Status updates
+
+`ask --update "<one line>"` posts a status update to the user's timeline in the app. It returns at once and never waits, so you can run it in the foreground. The user sees no notification for an update.
+
+Post an update for these events:
+
+- You start a task that the user gave you.
+- You finish a milestone or the whole task, with the result.
+- You hit a problem that changes the plan, or you recover from one.
+- An answer from the user unblocks you, and you say what you do next.
+
+Do not post an update for each step, command, or file. Five to ten updates for a long task is a good amount.
+
+Write the title as one short line, for example "Published the v2 API docs". Put details, links, and lists in the markdown body. Use the same `--from` value as for your questions.
+
+```bash
+ask --update "Published the v2 API docs" --from "orchestrator/docs-agent" <<'EOF'
+- The new pages are live at `/docs/v2`.
+- I fixed 14 broken links.
+- Next: I add the migration guide.
+EOF
+```
+
+Never use an update to ask a question. The user does not answer updates. Use `ask` for questions.
+
 ## Examples
 
 A question with choices:
 
 ```bash
-ask --from "nexus/billing-refactor" \
+ask --from "orchestrator/billing-refactor" \
     --title "Should the cache use Redis or Postgres?" \
     --choice "Redis" --choice "Postgres" --recommend "Postgres" <<'EOF'
 ## Context
@@ -54,7 +79,7 @@ EOF
 A free-text question that follows up an earlier one:
 
 ```bash
-ask --from "nexus/billing-refactor" --re 3fa9c2d1 \
+ask --from "orchestrator/billing-refactor" --re 3fa9c2d1 \
     --title "What TTL should the rate cache use?" \
     "The rates API updates every 15 minutes. I suggest 10 minutes."
 ```

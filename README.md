@@ -2,6 +2,10 @@
 
 agent-ask is a question queue between AI agents and you. An agent runs `ask` with one question. The question appears in a macOS menu bar app with markdown formatting. You answer it, and `ask` prints your answer for the agent to use.
 
+Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent.
+
+An iPhone app shows the same questions and updates over your local network.
+
 Each question has its own id, and each answer goes to that id. Answers do not get mixed up, even with many agents asking at the same time.
 
 ## Why
@@ -18,8 +22,8 @@ agent ──ask──▶ server (FastAPI + SQLite) ◀──── Agent Ask app
 There are four parts:
 
 - `bin/ask` is a Python CLI with no dependencies. It sends a question and waits for the answer.
-- `server/ask_server.py` is a FastAPI server that stores questions in SQLite. It listens on `127.0.0.1:7317` only.
-- `app/` is a SwiftUI menu bar app. It shows pending questions and sends a notification for each new one. It also keeps a searchable history.
+- `server/ask_server.py` is a FastAPI server that stores questions in SQLite. It listens on port 7317.
+- `app/` holds two SwiftUI apps that share their views. The macOS menu bar app shows pending questions and sends a notification for each new one. The iOS app connects to the Mac over your local network.
 - `skill/SKILL.md` is a Claude Code skill that teaches agents how to use `ask`.
 
 The server runs as a launchd agent, so it starts at login and restarts after a crash. Agents do not depend on the app. If you quit the app, questions wait in the queue until you open it again.
@@ -75,16 +79,48 @@ EOF
 
 The command waits. After you click a choice or send a reply in the app, your answer appears on stdout.
 
+## Post a status update
+
+```bash
+ask --update "Published the v2 API docs" --from "my-agent" "Next: I add the migration guide."
+```
+
+The command returns at once. Updates do not send notifications and do not wait for an answer.
+
 ## Answer questions
 
-Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has two tabs:
+Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has three tabs:
 
 - Pending lists open questions. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
 - History lists answered and dismissed questions, newest first, with your answers.
+- Updates shows the status updates as a timeline, grouped by day. Select an agent in the sidebar to see only its updates.
 
-Use the search field to filter either tab by title, body, source, or answer.
+Use the search field to filter any tab by title, body, source, or answer.
 
 You can also answer from the notification. Choices show as buttons, and Reply lets you type an answer.
+
+## iPhone app
+
+The iPhone app connects to the server on your Mac over your local network. It shows the same Pending, History, and Updates tabs.
+
+To install it on your iPhone, do these steps on the Mac:
+
+1. Connect your iPhone, or pair it with Xcode over Wi-Fi.
+2. Generate the project with your Apple Developer team ID:
+
+   ```bash
+   cd app
+   AGENT_ASK_TEAM=<your team ID> xcodegen generate
+   open AgentAsk.xcodeproj
+   ```
+
+3. In Xcode, select the AgentAskiOS scheme and your iPhone, then click Run.
+
+To connect the app, open the Agent Ask menu in the Mac menu bar. It shows the iPhone address, for example `http://Your-Mac.local:7317`, and a 6-digit pairing code. On the iPhone, enter both in Settings, then tap Test Connection.
+
+The first time the iPhone app connects, iOS asks for permission to use the local network. Allow it. If the macOS firewall is on, macOS can also ask to allow incoming connections for `python3`. Allow that too.
+
+The iPhone app refreshes only while it is open. It does not send notifications.
 
 ## CLI reference
 
@@ -92,6 +128,7 @@ You can also answer from the notification. Choices show as buttons, and Reply le
 ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
 ask --wait ID [--timeout SECONDS]
 ask --cancel ID
+ask --update TITLE [--from NAME] [BODY]
 ```
 
 | Option | Meaning |
@@ -106,6 +143,7 @@ ask --cancel ID
 | `--timeout` | Stop waiting after this many seconds. |
 | `--wait` | Wait for the answer to an existing question. |
 | `--cancel` | Withdraw a question that no longer needs an answer. |
+| `-u`, `--update` | Post a status update with this title, then exit. `BODY` is optional. |
 
 | Exit code | Meaning |
 |-|-|
@@ -135,6 +173,9 @@ The CLI and the app use this API. You can call it directly from any language.
 | `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. |
 | `POST /questions/{id}/answer` | Answer a question. Body: `{"answer": "..."}`. If the question is already closed, returns 409. |
 | `POST /questions/{id}/cancel` | Close a question without an answer. |
+| `POST /updates` | Post a status update. Body: `{"source", "title", "body"}`. |
+| `GET /updates?source=NAME&limit=500` | List updates, newest first. `source` is optional. |
+| `GET /pairing` | The pairing code and the LAN addresses. Answers only on the Mac itself. |
 
 While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 
@@ -143,17 +184,26 @@ While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 | Variable | Used by | Default |
 |-|-|-|
 | `AGENT_ASK_PORT` | Server, CLI | `7317` |
+| `AGENT_ASK_HOST` | Server | `0.0.0.0` (all networks). Set `127.0.0.1` to turn off LAN access. |
 | `AGENT_ASK_DB` | Server | `~/.agent-ask/asks.db` |
 | `AGENT_ASK_URL` | CLI, app | `http://127.0.0.1:7317` |
 | `AGENT_ASK_FROM` | CLI | Name of the current folder |
 
-The server log is at `~/.agent-ask/server.log`.
+The server log is at `~/.agent-ask/server.log`. The pairing code is in `~/.agent-ask/pairing-code`. To get a new code, delete that file and restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`.
 
 The app does not get variables from your shell. If you change the port, run `launchctl setenv AGENT_ASK_URL http://127.0.0.1:<port>`, then restart the app.
 
 ## Security
 
-The server listens on `127.0.0.1` only and has no authentication. Any process on your Mac can ask and answer questions. Do not expose the port to a network.
+The server listens on all networks, so the iPhone app can reach it.
+
+- Requests from the Mac itself need no code. Any process on your Mac can ask and answer questions.
+- Requests from other devices must send the 6-digit pairing code in the `X-Agent-Ask-Code` header. Without it, the server returns 401.
+- After 20 wrong codes from one address, the server blocks that address for 10 minutes.
+- The server sends the pairing code only to the Mac itself, through `GET /pairing`.
+- Traffic is plain HTTP, so other devices on the same network can read it.
+
+A 6-digit code keeps out casual access on a home network. It is not strong protection on a shared or public network. On such a network, set `AGENT_ASK_HOST=127.0.0.1` in the launchd plist to turn off LAN access.
 
 ## Development
 

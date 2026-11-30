@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ask: send one question to the agent-ask queue and wait for the human's answer.
+ask --update: post a status update to the timeline. It never waits.
 
 Exit codes: 0 answered (answer on stdout), 1 error, 2 cancelled or dismissed, 3 timed out (id on stdout).
 """
@@ -53,13 +54,14 @@ def main() -> None:
     p = argparse.ArgumentParser(prog="ask", description="Ask the human one question and wait for the answer.")
     p.add_argument("body", nargs="?", help="markdown body. If omitted, read from stdin.")
     p.add_argument("-t", "--title", help="one-line question (required when asking)")
-    p.add_argument("-f", "--from", dest="source", help="who is asking, e.g. 'nexus/billing-agent'")
+    p.add_argument("-f", "--from", dest="source", help="who is asking, e.g. 'orchestrator/billing-agent'")
     p.add_argument("-c", "--choice", action="append", default=[], help="a quick-answer button. Repeat for more.")
     p.add_argument("-r", "--recommend", metavar="CHOICE", help="the choice you recommend. Must match a --choice.")
     p.add_argument("--re", help="id of an earlier question this one follows up")
     p.add_argument("--no-wait", action="store_true", help="print the new id and exit at once")
     p.add_argument("--timeout", type=float, help="give up after this many seconds (exit 3)")
     p.add_argument("--wait", metavar="ID", help="wait for the answer to an existing question")
+    p.add_argument("-u", "--update", metavar="TITLE", help="post a one-line status update (BODY optional) and exit")
     p.add_argument("--cancel", metavar="ID", help="withdraw a question you no longer need answered")
     a = p.parse_args()
 
@@ -69,14 +71,19 @@ def main() -> None:
         return
     if a.wait:
         wait_for(a.wait, a.timeout)
+
+    body = a.body if a.body is not None else ("" if sys.stdin.isatty() else sys.stdin.read())
+    source = a.source or os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
+    if a.update:
+        u = call("POST", "/updates", {"source": source, "title": a.update, "body": body})
+        print(f"posted update {u['id']}")
+        return
     if not a.title:
         p.error("--title is required when asking a question")
 
     if a.recommend is not None and a.recommend not in a.choice:
         p.error(f"--recommend {a.recommend!r} must exactly match one of the --choice values")
 
-    body = a.body if a.body is not None else ("" if sys.stdin.isatty() else sys.stdin.read())
-    source = a.source or os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
     q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re, "recommended": a.recommend})
     if a.no_wait:
         print(q["id"])
