@@ -56,7 +56,7 @@ class E2E(unittest.TestCase):
 
     def test_blocking_ask_gets_answer(self):
         out = {}
-        t = threading.Thread(target=lambda: out.update(r=self.ask("-t", "Pick DB", "-c", "Redis", "-f", "test",
+        t = threading.Thread(target=lambda: out.update(r=self.ask("-t", "Pick DB", "-c", "Redis", "-c", "PG", "-r", "PG", "-f", "test",
                                                                      stdin="## Why\nNeed a cache")))
         t.start()
         for _ in range(50):
@@ -66,7 +66,8 @@ class E2E(unittest.TestCase):
                 break
             time.sleep(0.1)
         q = pending[0]
-        self.assertEqual((q["body"], q["choices"], q["source"]), ("## Why\nNeed a cache", ["Redis"], "test"))
+        self.assertEqual((q["body"], q["choices"], q["source"], q["recommended"]),
+                         ("## Why\nNeed a cache", ["Redis", "PG"], "test", "PG"))
         self.assertEqual(post(f"/questions/{q['id']}/answer", {"answer": "Redis"})[0], 200)
         t.join()
         self.assertEqual((out["r"].returncode, out["r"].stdout), (0, "Redis\n"))
@@ -91,6 +92,9 @@ class E2E(unittest.TestCase):
     def test_validation(self):
         self.assertEqual(post("/questions", {"source": "x", "title": ""})[0], 422)
         self.assertEqual(self.ask("body-only").returncode, 2)  # argparse error: --title required
+        bad = {"source": "x", "title": "t", "choices": ["A"], "recommended": "B"}
+        self.assertEqual(post("/questions", bad)[0], 422)
+        self.assertEqual(self.ask("-t", "t", "-c", "A", "-r", "B", "x").returncode, 2)
 
 
 if __name__ == "__main__":

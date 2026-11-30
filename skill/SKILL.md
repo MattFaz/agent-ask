@@ -13,6 +13,7 @@ The `ask` command puts one question in the user's queue. The user sees it in the
 - Put the question in `--title` as one short line that ends with a question mark.
 - Put the context in the body as markdown. The user switches between many agents, so state what you are working on, why you are blocked, and what you will do with each answer.
 - If the answer is one of a few options, give a `--choice` button for each. The user can still type a free answer, so handle text that matches no choice.
+- If you prefer one option, pass it with `--recommend`. The value must exactly match one of the `--choice` values. Explain the reason in the body. The app marks that button with a star.
 - Set `--from` to a name that identifies you, for example `nexus/billing-refactor` or `orchestrator/api-tests`.
 - If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
 - If the question stops mattering, withdraw it with `ask --cancel <id>`.
@@ -35,12 +36,14 @@ A question with choices:
 ```bash
 ask --from "nexus/billing-refactor" \
     --title "Should the cache use Redis or Postgres?" \
-    --choice "Redis" --choice "Postgres" <<'EOF'
+    --choice "Redis" --choice "Postgres" --recommend "Postgres" <<'EOF'
 ## Context
 I am adding a cache for exchange rates in `billing/rates.py`.
 
 - **Redis**: faster, but adds a new service to `docker-compose.yml`.
 - **Postgres**: no new service, about 5 ms slower per lookup.
+
+I recommend Postgres, because the extra 5 ms is small next to the API call, and we avoid a new service.
 
 I will start the migration as soon as you pick one.
 EOF

@@ -104,6 +104,11 @@ struct QuestionHeader: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            if let rec = q.recommended {
+                Label("Recommends: \(rec)", systemImage: "star.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
         }
     }
 }
@@ -179,7 +184,16 @@ struct QuestionView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
                             ForEach(q.choices, id: \.self) { c in
-                                Button(c) { send(c) }.controlSize(.large)
+                                if c == q.recommended {
+                                    Button { send(c) } label: { Label(c, systemImage: "star.fill") }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(.orange)
+                                        .controlSize(.large)
+                                        .help("The agent recommends this choice")
+                                        .accessibilityLabel("\(c), recommended")
+                                } else {
+                                    Button(c) { send(c) }.controlSize(.large)
+                                }
                             }
                         }
                     }

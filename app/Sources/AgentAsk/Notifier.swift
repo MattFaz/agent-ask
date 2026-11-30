@@ -12,7 +12,7 @@ enum Notifier {
     static func syncCategories(_ questions: [Question]) {
         let cats = questions.map { q in
             var actions: [UNNotificationAction] = q.choices.enumerated().map { i, c in
-                UNNotificationAction(identifier: "choice:\(i)", title: c)
+                UNNotificationAction(identifier: "choice:\(i)", title: c == q.recommended ? "★ \(c)" : c)
             }
             actions.append(UNTextInputNotificationAction(
                 identifier: "reply", title: "Reply", textInputButtonTitle: "Send", textInputPlaceholder: "Answer"))
@@ -24,7 +24,7 @@ enum Notifier {
     static func post(_ q: Question) {
         let content = UNMutableNotificationContent()
         content.title = q.title
-        content.subtitle = q.source
+        content.subtitle = q.recommended.map { "\(q.source) · recommends \($0)" } ?? q.source
         content.body = String(q.body.prefix(200))
         content.sound = .default
         content.categoryIdentifier = "q-\(q.id)"

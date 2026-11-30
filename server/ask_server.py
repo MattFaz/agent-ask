@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 DB_PATH = Path(os.environ.get("AGENT_ASK_DB", "~/.agent-ask/asks.db")).expanduser()
 PORT = int(os.environ.get("AGENT_ASK_PORT", "7317"))
@@ -42,6 +42,7 @@ def init_db() -> None:
                 body TEXT NOT NULL,
                 choices TEXT NOT NULL,
                 re TEXT,
+                recommended TEXT,
                 status TEXT NOT NULL,
                 answer TEXT,
                 created_at REAL NOT NULL,
@@ -49,6 +50,9 @@ def init_db() -> None:
             )"""
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON questions(status, created_at)")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
+        if "recommended" not in cols:  # databases created before recommendations existed
+            conn.execute("ALTER TABLE questions ADD COLUMN recommended TEXT")
 
 
 init_db()
@@ -60,6 +64,13 @@ class NewQuestion(BaseModel):
     body: str = Field(default="", max_length=200_000)
     choices: list[str] = Field(default_factory=list, max_length=12)
     re: str | None = Field(default=None, max_length=64)
+    recommended: str | None = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def recommended_is_a_choice(self):
+        if self.recommended is not None and self.recommended not in self.choices:
+            raise ValueError("recommended must be one of the choices")
+        return self
 
 
 class Answer(BaseModel):
@@ -100,9 +111,9 @@ def create(q: NewQuestion) -> dict:
     qid = secrets.token_hex(4)
     with db() as conn:
         conn.execute(
-            "INSERT INTO questions (id, source, title, body, choices, re, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-            (qid, q.source, q.title, q.body, json.dumps(q.choices), q.re, time.time()),
+            "INSERT INTO questions (id, source, title, body, choices, re, recommended, status, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+            (qid, q.source, q.title, q.body, json.dumps(q.choices), q.re, q.recommended, time.time()),
         )
     return get_row(qid)
 

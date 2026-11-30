@@ -62,12 +62,14 @@ You can run `./install.sh` again at any time, for example after you change the c
 ```bash
 ask --from "my-agent" \
     --title "Should the cache use Redis or Postgres?" \
-    --choice "Redis" --choice "Postgres" <<'EOF'
+    --choice "Redis" --choice "Postgres" --recommend "Postgres" <<'EOF'
 ## Context
 I am adding a cache for exchange rates.
 
 - **Redis** is faster, but it adds a new service.
 - **Postgres** needs no new service, but it is about 5 ms slower per lookup.
+
+I recommend Postgres, because we avoid a new service.
 EOF
 ```
 
@@ -77,7 +79,7 @@ The command waits. After you click a choice or send a reply in the app, your ans
 
 Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has two tabs:
 
-- Pending lists open questions. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
+- Pending lists open questions. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
 - History lists answered and dismissed questions, newest first, with your answers.
 
 Use the search field to filter either tab by title, body, source, or answer.
@@ -87,7 +89,7 @@ You can also answer from the notification. Choices show as buttons, and Reply le
 ## CLI reference
 
 ```
-ask --title TITLE [--from NAME] [--choice TEXT]... [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
+ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
 ask --wait ID [--timeout SECONDS]
 ask --cancel ID
 ```
@@ -98,6 +100,7 @@ ask --cancel ID
 | `-t`, `--title` | One-line question. For a new question, this option is required. |
 | `-f`, `--from` | Who is asking. The default is `$AGENT_ASK_FROM`, or else the name of the current folder. |
 | `-c`, `--choice` | A quick-answer button. Repeat the option for more buttons. You can still type a free answer. |
+| `-r`, `--recommend` | The choice that the agent recommends. It must exactly match one of the `--choice` values. The app marks it with a star. |
 | `--re` | The id of an earlier question that this question follows up. |
 | `--no-wait` | Print the new id and exit at once. |
 | `--timeout` | Stop waiting after this many seconds. |
@@ -127,7 +130,7 @@ The CLI and the app use this API. You can call it directly from any language.
 
 | Method and path | Purpose |
 |-|-|
-| `POST /questions` | Create a question. Body: `{"source", "title", "body", "choices", "re"}`. Returns the question with its `id`. |
+| `POST /questions` | Create a question. Body: `{"source", "title", "body", "choices", "recommended", "re"}`. `recommended` must be one of `choices`. Returns the question with its `id`. |
 | `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `cancelled`, `closed` (answered or cancelled), or `all`. |
 | `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. |
 | `POST /questions/{id}/answer` | Answer a question. Body: `{"answer": "..."}`. If the question is already closed, returns 409. |

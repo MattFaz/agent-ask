@@ -9,6 +9,7 @@ struct Question: Codable, Identifiable, Equatable {
     let body: String
     let choices: [String]
     let re: String?
+    let recommended: String?
     let status: String
     let answer: String?
     let createdAt: Double

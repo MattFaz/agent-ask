@@ -55,6 +55,7 @@ def main() -> None:
     p.add_argument("-t", "--title", help="one-line question (required when asking)")
     p.add_argument("-f", "--from", dest="source", help="who is asking, e.g. 'nexus/billing-agent'")
     p.add_argument("-c", "--choice", action="append", default=[], help="a quick-answer button. Repeat for more.")
+    p.add_argument("-r", "--recommend", metavar="CHOICE", help="the choice you recommend. Must match a --choice.")
     p.add_argument("--re", help="id of an earlier question this one follows up")
     p.add_argument("--no-wait", action="store_true", help="print the new id and exit at once")
     p.add_argument("--timeout", type=float, help="give up after this many seconds (exit 3)")
@@ -71,9 +72,12 @@ def main() -> None:
     if not a.title:
         p.error("--title is required when asking a question")
 
+    if a.recommend is not None and a.recommend not in a.choice:
+        p.error(f"--recommend {a.recommend!r} must exactly match one of the --choice values")
+
     body = a.body if a.body is not None else ("" if sys.stdin.isatty() else sys.stdin.read())
     source = a.source or os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
-    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re})
+    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re, "recommended": a.recommend})
     if a.no_wait:
         print(q["id"])
         return
