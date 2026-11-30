@@ -25,6 +25,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.mattfaz.agentask
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.0"
+        # Textual's `.textual.textSelection` is @inlinable, so its #if flag is checked in this module, not in Textual.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) TEXTUAL_ENABLE_TEXT_SELECTION TEXTUAL_ENABLE_LINKS"
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         CODE_SIGN_IDENTITY: "-"
