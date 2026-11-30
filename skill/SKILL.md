@@ -7,13 +7,15 @@ description: Ask the human a question and wait for the answer through the agent-
 
 The `ask` command puts one question in the user's queue. The user sees it in the Agent Ask menu bar app, reads it with markdown formatting, and answers it. `ask` then prints the answer to stdout. Each question has its own id, so answers never get mixed up between questions or agents.
 
+If you recommend one of the choices, always add `--recommend "<choice>"` to the command. Agents often forget this flag.
+
 ## Rules
 
 - Ask one decision per call. If you have three questions, run `ask` three times. Never put a numbered list of separate questions in one body.
 - Put the question in `--title` as one short line that ends with a question mark.
 - Put the context in the body as markdown. The user switches between many agents, so state what you are working on, why you are blocked, and what you will do with each answer.
 - If the answer is one of a few options, give a `--choice` button for each. The user can still type a free answer, so handle text that matches no choice.
-- If you prefer one option, pass it with `--recommend`. The value must exactly match one of the `--choice` values. Explain the reason in the body. The app marks that button with a star.
+- If you have a preferred option, you must pass it with `--recommend`. A recommendation in the body text alone is not enough, because the app highlights only the `--recommend` choice with a star. The value must exactly match one of the `--choice` values. Explain the reason in the body.
 - Set `--from` to a name that identifies you, for example `nexus/billing-refactor` or `orchestrator/api-tests`.
 - If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
 - If the question stops mattering, withdraw it with `ask --cancel <id>`.
