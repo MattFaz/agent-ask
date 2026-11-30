@@ -14,9 +14,18 @@ struct Question: Codable, Identifiable, Equatable {
     let answer: String?
     let createdAt: Double
     let closedAt: Double?
+    let urgent: Bool
+    let lastSeen: Double?
+    let deliveredAt: Double?
+    let agentWaiting: Bool
 
     var created: Date { Date(timeIntervalSince1970: createdAt) }
     var closed: Date? { closedAt.map { Date(timeIntervalSince1970: $0) } }
+    var seen: Date { Date(timeIntervalSince1970: lastSeen ?? createdAt) }
+    var delivered: Date? { deliveredAt.map { Date(timeIntervalSince1970: $0) } }
+
+    /// Pending, nobody is waiting for it, and the agent has been gone for over an hour.
+    var isStale: Bool { status == "pending" && !agentWaiting && seen.timeIntervalSinceNow < -3600 }
 
     func matches(_ search: String) -> Bool {
         search.isEmpty || [title, body, source, answer ?? ""].contains { $0.localizedCaseInsensitiveContains(search) }
@@ -81,6 +90,11 @@ final class Store {
     var historySelection: String?
     var search = ""
     var updates: [Update] = []
+    var allQuestions: [Question] = []  // for the timeline
+    #if os(iOS)
+    var pushToken: String?
+    private var registeredPush: String?  // "<server>|<token>" last sent to the server
+    #endif
     var updateSource = ""  // "" means all agents
     var drafts: [String: String] = [:]
     var serverUp = true
@@ -168,7 +182,20 @@ final class Store {
             if tab == .updates {
                 let u: [Update] = try await fetch("updates", [URLQueryItem(name: "limit", value: "1000")])
                 if u != updates { updates = u }
+                let q: [Question] = try await fetch("questions", [
+                    URLQueryItem(name: "status", value: "all"), URLQueryItem(name: "limit", value: "1000")])
+                if q != allQuestions { allQuestions = q }
             }
+            #if os(iOS)
+            await registerPushIfNeeded()
+            // Clear alerts for questions answered elsewhere, for example on the Mac.
+            let open = Set(pending.map(\.id))
+            let center = UNUserNotificationCenter.current()
+            let stale = await center.deliveredNotifications()
+                .filter { !open.contains($0.request.content.userInfo["id"] as? String ?? "") }
+                .map(\.request.identifier)
+            if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
+            #endif
         } catch {
             serverUp = false
             connectionError = error.localizedDescription
@@ -182,6 +209,31 @@ final class Store {
     func dismiss(_ id: String) async {
         await close(id, path: "cancel", body: nil)
     }
+
+    func dismissStale() async {
+        for q in pending where q.isStale {
+            await close(q.id, path: "cancel", body: nil)
+        }
+    }
+
+    #if os(iOS)
+    private func registerPushIfNeeded() async {
+        guard let pushToken, registeredPush != "\(serverURL)|\(pushToken)" else { return }
+        #if DEBUG
+        let sandbox = "true"  // Xcode debug builds get tokens from Apple's sandbox push service
+        #else
+        let sandbox = "false"
+        #endif
+        do {
+            var req = try request("devices", method: "POST")
+            req.httpBody = Data(#"{"token":"\#(pushToken)","sandbox":\#(sandbox)}"#.utf8)
+            _ = try await send(req)
+            registeredPush = "\(serverURL)|\(pushToken)"
+        } catch {
+            lastError = "Could not register for notifications: \(error.localizedDescription)"
+        }
+    }
+    #endif
 
     private func close(_ id: String, path: String, body: [String: String]?) async {
         do {

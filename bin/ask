@@ -57,6 +57,7 @@ def main() -> None:
     p.add_argument("-f", "--from", dest="source", help="who is asking, e.g. 'orchestrator/billing-agent'")
     p.add_argument("-c", "--choice", action="append", default=[], help="a quick-answer button. Repeat for more.")
     p.add_argument("-r", "--recommend", metavar="CHOICE", help="the choice you recommend. Must match a --choice.")
+    p.add_argument("--urgent", action="store_true", help="you are blocked and cannot do other work until answered")
     p.add_argument("--re", help="id of an earlier question this one follows up")
     p.add_argument("--no-wait", action="store_true", help="print the new id and exit at once")
     p.add_argument("--timeout", type=float, help="give up after this many seconds (exit 3)")
@@ -84,7 +85,7 @@ def main() -> None:
     if a.recommend is not None and a.recommend not in a.choice:
         p.error(f"--recommend {a.recommend!r} must exactly match one of the --choice values")
 
-    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re, "recommended": a.recommend})
+    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re, "recommended": a.recommend, "urgent": a.urgent})
     if a.no_wait:
         print(q["id"])
         return

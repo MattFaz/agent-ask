@@ -5,6 +5,7 @@ struct ContentView: View {
     @Environment(Store.self) private var store
     @Environment(\.openWindow) private var openWindow
     @State private var showSettings = false
+    @State private var confirmStale = false
 
     var body: some View {
         @Bindable var store = store
@@ -16,20 +17,35 @@ struct ContentView: View {
                 Picker("View", selection: $store.tab) {
                     Text("Pending (\(store.pending.count))").tag(Tab.pending)
                     Text("History").tag(Tab.history)
-                    Text("Updates").tag(Tab.updates)
+                    Text("Timeline").tag(Tab.updates)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .padding(8)
                 if store.tab == .pending {
                     QuestionList(questions: store.pending.filter { $0.matches(store.search) },
-                                 selection: $store.selection, empty: "No questions",
+                                 selection: $store.selection, grouped: true, empty: "No questions",
                                  emptyDetail: "Agents have nothing to ask right now.")
+                    let stale = store.pending.filter(\.isStale).count
+                    if stale > 0 {
+                        Button("Dismiss \(stale) stale question\(stale == 1 ? "" : "s")", role: .destructive) {
+                            confirmStale = true
+                        }
+                        .padding(8)
+                        .help("Questions whose agent stopped waiting over an hour ago")
+                        .accessibilityIdentifier("pending.dismissStale")
+                        .confirmationDialog("Dismiss \(stale) stale question\(stale == 1 ? "" : "s")?",
+                                            isPresented: $confirmStale) {
+                            Button("Dismiss", role: .destructive) { Task { await store.dismissStale() } }
+                        } message: {
+                            Text("Their agents stopped waiting over an hour ago. If an agent comes back, it gets exit code 2.")
+                        }
+                    }
                 } else if store.tab == .updates {
-                    SourceList(updates: store.updates, selection: $store.updateSource)
+                    SourceList(entries: timeline, selection: $store.updateSource)
                 } else {
                     QuestionList(questions: store.history.filter { $0.matches(store.search) },
-                                 selection: $store.historySelection, empty: "No history",
+                                 selection: $store.historySelection, grouped: false, empty: "No history",
                                  emptyDetail: "Answered and dismissed questions show here.")
                 }
             }
@@ -47,7 +63,7 @@ struct ContentView: View {
             } else if store.tab == .history, let q = store.selectedHistory {
                 HistoryView(q: q).id(q.id)
             } else if store.tab == .updates {
-                UpdatesFeed(updates: store.updates.filter {
+                UpdatesFeed(entries: timeline.filter {
                     (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
                 }, showSource: store.updateSource.isEmpty)
             } else {
@@ -67,6 +83,8 @@ struct ContentView: View {
 }
 
 extension ContentView {
+    var timeline: [TimelineEntry] { TimelineEntry.build(updates: store.updates, questions: store.allQuestions) }
+
     @ViewBuilder var banner: some View {
         if store.baseURL == nil {
             Banner(text: "Set the server address and pairing code in Settings.")
@@ -81,24 +99,28 @@ extension ContentView {
 struct QuestionList: View {
     let questions: [Question]
     @Binding var selection: String?
+    let grouped: Bool
     let empty: String
     let emptyDetail: String
 
     var body: some View {
-        List(questions, selection: $selection) { q in
-            VStack(alignment: .leading, spacing: 2) {
-                Text(q.title).lineLimit(2)
-                HStack(spacing: 4) {
-                    if q.status != "pending" { StatusBadge(status: q.status) }
-                    Text(q.source)
-                    Text("·")
-                    Text(q.closed ?? q.created, style: .relative)
+        List(selection: $selection) {
+            if grouped {
+                // Agents with an urgent question first, then the agent that has waited longest.
+                let bySource = Dictionary(grouping: questions, by: \.source)
+                let order = bySource.keys.sorted { a, b in
+                    let ua = bySource[a]!.contains(where: \.urgent), ub = bySource[b]!.contains(where: \.urgent)
+                    if ua != ub { return ua }
+                    return bySource[a]!.map(\.createdAt).min()! < bySource[b]!.map(\.createdAt).min()!
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                ForEach(order, id: \.self) { source in
+                    Section(source) {
+                        ForEach(bySource[source]!) { QuestionRow(q: $0, showSource: false) }
+                    }
+                }
+            } else {
+                ForEach(questions) { QuestionRow(q: $0, showSource: true) }
             }
-            .padding(.vertical, 2)
-            .tag(q.id)
         }
         .overlay {
             if questions.isEmpty {
@@ -108,22 +130,98 @@ struct QuestionList: View {
     }
 }
 
-/// Sidebar for the Updates tab: "All agents", then one row per source, most recent first.
+struct QuestionRow: View {
+    let q: Question
+    let showSource: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if q.urgent {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.red)
+                        .accessibilityLabel("Urgent")
+                }
+                Text(q.title).lineLimit(2)
+            }
+            HStack(spacing: 4) {
+                if q.status != "pending" { StatusBadge(status: q.status) }
+                if q.status == "pending" && !q.agentWaiting {
+                    Image(systemName: "moon.zzz").foregroundStyle(.orange).help("The agent is not waiting")
+                        .accessibilityLabel("Agent not waiting")
+                }
+                if showSource {
+                    Text(q.source)
+                    Text("·")
+                }
+                Text(q.closed ?? q.created, style: .relative)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+        .tag(q.id)
+    }
+}
+
+/// One row in the timeline: a status update, a question being asked, or a question being closed.
+enum TimelineEntry: Identifiable {
+    case update(Update)
+    case asked(Question)
+    case closed(Question)
+
+    var id: String {
+        switch self {
+        case .update(let u): return "u-\(u.id)"
+        case .asked(let q): return "a-\(q.id)"
+        case .closed(let q): return "c-\(q.id)"
+        }
+    }
+
+    var source: String {
+        switch self {
+        case .update(let u): return u.source
+        case .asked(let q), .closed(let q): return q.source
+        }
+    }
+
+    var date: Date {
+        switch self {
+        case .update(let u): return u.created
+        case .asked(let q): return q.created
+        case .closed(let q): return q.closed ?? q.created
+        }
+    }
+
+    func matches(_ search: String) -> Bool {
+        switch self {
+        case .update(let u): return u.matches(search)
+        case .asked(let q), .closed(let q): return q.matches(search)
+        }
+    }
+
+    static func build(updates: [Update], questions: [Question]) -> [TimelineEntry] {
+        let asked = questions.map(TimelineEntry.asked)
+        let closed = questions.filter { $0.closedAt != nil }.map(TimelineEntry.closed)
+        return (updates.map(TimelineEntry.update) + asked + closed).sorted { $0.date > $1.date }
+    }
+}
+
+/// Sidebar for the Timeline tab: "All agents", then one row per source, most recent first.
 struct SourceList: View {
-    let updates: [Update]
+    let entries: [TimelineEntry]
     @Binding var selection: String
 
     var body: some View {
-        // updates arrive newest first, so the first one seen per source is its latest
+        // entries arrive newest first, so the first one seen per source is its latest
         var latest: [String: Date] = [:]
         var counts: [String: Int] = [:]
-        for u in updates {
-            if latest[u.source] == nil { latest[u.source] = u.created }
-            counts[u.source, default: 0] += 1
+        for e in entries {
+            if latest[e.source] == nil { latest[e.source] = e.date }
+            counts[e.source, default: 0] += 1
         }
         let sources = latest.keys.sorted { latest[$0]! > latest[$1]! }
         return List(selection: Binding(get: { selection }, set: { selection = $0 ?? "" })) {
-            row("All agents", count: updates.count, last: updates.first?.created).tag("")
+            row("All agents", count: entries.count, last: entries.first?.date).tag("")
             ForEach(sources, id: \.self) { s in
                 row(s, count: counts[s] ?? 0, last: latest[s]).tag(s)
             }
@@ -134,7 +232,7 @@ struct SourceList: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(name).lineLimit(1)
             HStack(spacing: 4) {
-                Text("\(count) update\(count == 1 ? "" : "s")")
+                Text("\(count) event\(count == 1 ? "" : "s")")
                 if let last {
                     Text("·")
                     Text(last, style: .relative)
@@ -147,24 +245,24 @@ struct SourceList: View {
     }
 }
 
-/// The timeline: updates grouped by day, newest first.
+/// The timeline: updates and question events grouped by day, newest first.
 struct UpdatesFeed: View {
-    let updates: [Update]
+    let entries: [TimelineEntry]
     let showSource: Bool
 
     var body: some View {
-        let days = Dictionary(grouping: updates) { Calendar.current.startOfDay(for: $0.created) }
+        let days = Dictionary(grouping: entries) { Calendar.current.startOfDay(for: $0.date) }
         let order = days.keys.sorted(by: >)
-        if updates.isEmpty {
-            ContentUnavailableView("No updates", systemImage: "list.bullet.rectangle",
-                                   description: Text("Agents post updates with ask --update."))
+        if entries.isEmpty {
+            ContentUnavailableView("Nothing yet", systemImage: "list.bullet.rectangle",
+                                   description: Text("Agents post updates with ask --update. Questions show here too."))
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0, pinnedViews: .sectionHeaders) {
                     ForEach(order, id: \.self) { day in
                         Section {
-                            ForEach(days[day]!) { u in
-                                UpdateRow(u: u, showSource: showSource)
+                            ForEach(days[day]!) { e in
+                                TimelineRow(entry: e, showSource: showSource)
                                 Divider().padding(.leading, 40)
                             }
                         } header: {
@@ -188,29 +286,56 @@ struct UpdatesFeed: View {
     }
 }
 
-struct UpdateRow: View {
-    let u: Update
+struct TimelineRow: View {
+    let entry: TimelineEntry
     let showSource: Bool
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 6)
+            icon.frame(width: 16).padding(.top, 2)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(u.title).font(.body.weight(.semibold)).textSelection(.enabled)
+                    Text(title).font(.body.weight(.semibold)).textSelection(.enabled)
                     Spacer()
-                    Text(u.created, format: .dateTime.hour().minute())
+                    Text(entry.date, format: .dateTime.hour().minute())
                         .font(.caption).foregroundStyle(.secondary)
-                        .help(u.created.formatted(date: .complete, time: .standard))
+                        .help(entry.date.formatted(date: .complete, time: .standard))
                 }
                 if showSource {
-                    Text(u.source).font(.caption).foregroundStyle(.secondary)
+                    Text(entry.source).font(.caption).foregroundStyle(.secondary)
                 }
-                if !u.body.isEmpty { Markdown(text: u.body) }
+                if !detail.isEmpty { Markdown(text: detail) }
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
+    }
+
+    private var title: String {
+        switch entry {
+        case .update(let u): return u.title
+        case .asked(let q): return "Asked: \(q.title)"
+        case .closed(let q): return (q.status == "answered" ? "Answered: " : "Dismissed: ") + q.title
+        }
+    }
+
+    private var detail: String {
+        switch entry {
+        case .update(let u): return u.body
+        case .asked: return ""  // the full question is in Pending or History
+        case .closed(let q): return q.answer ?? ""
+        }
+    }
+
+    @ViewBuilder private var icon: some View {
+        switch entry {
+        case .update:
+            Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 4)
+        case .asked(let q):
+            Image(systemName: "questionmark.bubble.fill").foregroundStyle(q.urgent ? .red : .orange)
+        case .closed(let q):
+            StatusBadge(status: q.status)
+        }
     }
 }
 
@@ -244,6 +369,33 @@ struct QuestionHeader: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
+            Group {
+                if q.urgent {
+                    Label("Urgent: the agent cannot do other work until you answer",
+                          systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.red)
+                }
+                if q.status == "pending" {
+                    if q.agentWaiting {
+                        Label("The agent is waiting for your answer", systemImage: "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("The agent is not waiting. Last seen \(q.seen, style: .relative) ago.",
+                              systemImage: "moon.zzz")
+                            .foregroundStyle(.orange)
+                    }
+                } else if q.status == "answered" {
+                    if let delivered = q.delivered {
+                        Label("The agent received your answer \(delivered, style: .relative) ago.",
+                              systemImage: "checkmark.message")
+                            .foregroundStyle(.green)
+                    } else {
+                        Label("The agent has not picked up your answer.", systemImage: "tray")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .font(.callout)
         }
     }
 }

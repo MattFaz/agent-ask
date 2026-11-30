@@ -16,6 +16,7 @@ If you recommend one of the choices, always add `--recommend "<choice>"` to the 
 - Put the context in the body as markdown. The user switches between many agents, so state what you are working on, why you are blocked, and what you will do with each answer.
 - If the answer is one of a few options, give a `--choice` button for each. The user can still type a free answer, so handle text that matches no choice.
 - If you have a preferred option, you must pass it with `--recommend`. A recommendation in the body text alone is not enough, because the app highlights only the `--recommend` choice with a star. The value must exactly match one of the `--choice` values. Explain the reason in the body.
+- Add `--urgent` only if you cannot do any other useful work until the user answers. If you can continue with other work while you wait, do not use it.
 - Set `--from` to a name that identifies you, for example `orchestrator/billing-refactor` or `orchestrator/api-tests`.
 - If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
 - If the question stops mattering, withdraw it with `ask --cancel <id>`.

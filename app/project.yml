@@ -16,6 +16,10 @@ settings:
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) TEXTUAL_ENABLE_TEXT_SELECTION TEXTUAL_ENABLE_LINKS"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+  configs:
+    # The base line above replaces XcodeGen's default DEBUG flag, so add it back for Debug builds.
+    Debug:
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG TEXTUAL_ENABLE_TEXT_SELECTION TEXTUAL_ENABLE_LINKS"
 targets:
   AgentAsk:
     type: application
@@ -51,6 +55,11 @@ targets:
         NSLocalNetworkUsageDescription: Agent Ask connects to the agent-ask server on your Mac over your local network.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+    entitlements:
+      path: Sources/iOS/AgentAskiOS.entitlements
+      properties:
+        aps-environment: development
+        com.apple.developer.usernotifications.time-sensitive: true
     settings:
       base:
         PRODUCT_NAME: AgentAsk

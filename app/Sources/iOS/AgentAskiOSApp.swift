@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct AgentAskiOSApp: App {
+    @UIApplicationDelegateAdaptor(PushDelegate.self) private var push
     @State private var store = Store.shared
 
     var body: some Scene {

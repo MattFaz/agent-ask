@@ -28,6 +28,7 @@ enum Notifier {
         content.body = String(q.body.prefix(200))
         content.sound = .default
         content.categoryIdentifier = "q-\(q.id)"
+        if q.urgent { content.interruptionLevel = .timeSensitive }
         content.userInfo = ["id": q.id, "choices": q.choices]
         center.add(UNNotificationRequest(identifier: q.id, content: content, trigger: nil))
     }

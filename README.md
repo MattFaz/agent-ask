@@ -91,9 +91,13 @@ The command returns at once. Updates do not send notifications and do not wait f
 
 Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has three tabs:
 
-- Pending lists open questions. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
+- Pending lists open questions, grouped by agent. Urgent questions come first and have a red mark. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
 - History lists answered and dismissed questions, newest first, with your answers.
-- Updates shows the status updates as a timeline, grouped by day. Select an agent in the sidebar to see only its updates.
+- Timeline shows the status updates and the question events (asked, answered, dismissed), grouped by day. Select an agent in the sidebar to see only its events.
+
+Each question shows whether its agent still waits for the answer. An agent waits while `ask` runs. If the agent stopped, for example because its session ended, the question shows a moon icon and the time the agent was last seen. After an answer, History shows whether the agent picked it up.
+
+If an agent stopped over an hour ago, its question is stale. Pending then shows a button that dismisses all stale questions at once.
 
 Use the search field to filter any tab by title, body, source, or answer.
 
@@ -101,7 +105,7 @@ You can also answer from the notification. Choices show as buttons, and Reply le
 
 ## iPhone app
 
-The iPhone app connects to the server on your Mac over your local network. It shows the same Pending, History, and Updates tabs.
+The iPhone app connects to the server on your Mac over your local network. It shows the same Pending, History, and Timeline tabs.
 
 To install it on your iPhone, do these steps on the Mac:
 
@@ -120,12 +124,35 @@ To connect the app, open the Agent Ask menu in the Mac menu bar. It shows the iP
 
 The first time the iPhone app connects, iOS asks for permission to use the local network. Allow it. If the macOS firewall is on, macOS can also ask to allow incoming connections for `python3`. Allow that too.
 
-The iPhone app refreshes only while it is open. It does not send notifications.
+The iPhone app refreshes only while it is open. To get alerts when the app is closed, set up push notifications.
+
+### Push notifications
+
+The server sends each new question to the iPhone through the Apple Push Notification service (APNs). The alert has an Accept recommendation action and a Reply action. Urgent questions are time-sensitive, so they show during a Focus mode. Push needs a paid Apple Developer account.
+
+1. On the Apple Developer site, open Certificates, Identifiers & Profiles, then Keys. Create a key with Apple Push Notifications service (APNs) turned on.
+2. Download the `.p8` key file and save it in `~/.agent-ask/`. Write down the key ID.
+3. Create `~/.agent-ask/apns.json`:
+
+   ```json
+   {
+     "key_path": "~/.agent-ask/AuthKey_ABC123DEFG.p8",
+     "key_id": "ABC123DEFG",
+     "team_id": "<your team ID>",
+     "topic": "com.mfazz.agentask"
+   }
+   ```
+
+   The `topic` is the bundle ID of the iPhone app. If you changed the bundle ID, use your bundle ID.
+4. Restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`.
+5. Open the iPhone app and allow notifications. The app sends its device token to the server.
+
+The push still goes through Apple, so the Mac needs internet access. The iPhone does not need to be on the same network to get the alert, but it must be on the same network to answer.
 
 ## CLI reference
 
 ```
-ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
+ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--urgent] [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
 ask --wait ID [--timeout SECONDS]
 ask --cancel ID
 ask --update TITLE [--from NAME] [BODY]
@@ -138,6 +165,7 @@ ask --update TITLE [--from NAME] [BODY]
 | `-f`, `--from` | Who is asking. The default is `$AGENT_ASK_FROM`, or else the name of the current folder. |
 | `-c`, `--choice` | A quick-answer button. Repeat the option for more buttons. You can still type a free answer. |
 | `-r`, `--recommend` | The choice that the agent recommends. It must exactly match one of the `--choice` values. The app marks it with a star. |
+| `--urgent` | The agent cannot do any other work until you answer. The app lists the question first, and the notification is time-sensitive. |
 | `--re` | The id of an earlier question that this question follows up. |
 | `--no-wait` | Print the new id and exit at once. |
 | `--timeout` | Stop waiting after this many seconds. |
@@ -168,14 +196,17 @@ The CLI and the app use this API. You can call it directly from any language.
 
 | Method and path | Purpose |
 |-|-|
-| `POST /questions` | Create a question. Body: `{"source", "title", "body", "choices", "recommended", "re"}`. `recommended` must be one of `choices`. Returns the question with its `id`. |
-| `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `cancelled`, `closed` (answered or cancelled), or `all`. |
-| `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. |
+| `POST /questions` | Create a question. Body: `{"source", "title", "body", "choices", "recommended", "urgent", "re"}`. `recommended` must be one of `choices`. Returns the question with its `id`. |
+| `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `cancelled`, `closed` (answered or cancelled), or `all`. Pending lists urgent questions first. |
+| `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. Only the asking agent calls this, so each call updates `last_seen`, and the first call after the answer sets `delivered_at`. |
 | `POST /questions/{id}/answer` | Answer a question. Body: `{"answer": "..."}`. If the question is already closed, returns 409. |
 | `POST /questions/{id}/cancel` | Close a question without an answer. |
 | `POST /updates` | Post a status update. Body: `{"source", "title", "body"}`. |
 | `GET /updates?source=NAME&limit=500` | List updates, newest first. `source` is optional. |
-| `GET /pairing` | The pairing code and the LAN addresses. Answers only on the Mac itself. |
+| `POST /devices` | Register an iPhone for push. Body: `{"token", "sandbox"}`. The app calls this itself. |
+| `GET /pairing` | The pairing code, the LAN addresses, and whether push is on. Answers only on the Mac itself. |
+
+A question also has these fields: `agent_waiting` is true while a long-poll is open or the agent polled in the last 90 seconds. `last_seen` and `delivered_at` are Unix times.
 
 While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 
@@ -188,6 +219,10 @@ While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 | `AGENT_ASK_DB` | Server | `~/.agent-ask/asks.db` |
 | `AGENT_ASK_URL` | CLI, app | `http://127.0.0.1:7317` |
 | `AGENT_ASK_FROM` | CLI | Name of the current folder |
+| `AGENT_ASK_RETENTION_DAYS` | Server | `30`. The server deletes answered and dismissed questions and updates older than this, at start and then every hour. It never deletes pending questions. Set `0` to keep everything. |
+| `AGENT_ASK_WAITING_GRACE` | Server | `90`. Seconds after its last poll that an agent still counts as waiting. |
+
+To set a server variable, run the installer with it, for example `AGENT_ASK_RETENTION_DAYS=90 ./install.sh`. The installer writes the variable into the launchd plist. Run the installer with the same variables each time, because it writes a new plist.
 
 The server log is at `~/.agent-ask/server.log`. The pairing code is in `~/.agent-ask/pairing-code`. To get a new code, delete that file and restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`.
 

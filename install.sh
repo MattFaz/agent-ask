@@ -10,6 +10,12 @@ UV="$(command -v uv)"
 mkdir -p "$HOME/.agent-ask" "$HOME/.local/bin" "$HOME/.claude/skills" "$HOME/Applications" "$HOME/Library/LaunchAgents"
 
 echo "Server: launchd agent $LABEL"
+# Pass server variables set for this install on to launchd, for example AGENT_ASK_RETENTION_DAYS=90 ./install.sh
+ENV_XML=""
+for v in AGENT_ASK_HOST AGENT_ASK_PORT AGENT_ASK_DB AGENT_ASK_RETENTION_DAYS AGENT_ASK_WAITING_GRACE; do
+  [ -n "$(printenv "$v")" ] || continue
+  ENV_XML="$ENV_XML<key>$v</key><string>$(printenv "$v")</string>"
+done
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -20,6 +26,7 @@ cat > "$PLIST" <<EOF
   <array><string>$UV</string><string>run</string><string>--script</string><string>$ROOT/server/ask_server.py</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>EnvironmentVariables</key><dict>$ENV_XML</dict>
   <key>StandardOutPath</key><string>$HOME/.agent-ask/server.log</string>
   <key>StandardErrorPath</key><string>$HOME/.agent-ask/server.log</string>
 </dict>

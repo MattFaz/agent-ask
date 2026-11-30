@@ -5,6 +5,7 @@ Run: python3 tests/test_e2e.py
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,8 @@ def post(path, data=None):
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req) as r:
-            return r.status, json.load(r)
+            body = r.read()
+            return r.status, json.loads(body) if body else None
     except urllib.error.HTTPError as e:
         e.close()
         return e.code, None
@@ -34,7 +36,12 @@ class E2E(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.env = {**os.environ, "AGENT_ASK_PORT": PORT, "AGENT_ASK_DB": f"{cls.tmp.name}/t.db"}
+        cls.env = {**os.environ, "AGENT_ASK_PORT": PORT, "AGENT_ASK_DB": f"{cls.tmp.name}/t.db",
+                   "AGENT_ASK_WAITING_GRACE": "2"}
+        cls.start_server()
+
+    @classmethod
+    def start_server(cls):
         cls.server = subprocess.Popen(["uv", "run", "--script", str(ROOT / "server/ask_server.py")], env=cls.env)
         for _ in range(100):
             try:
@@ -45,10 +52,18 @@ class E2E(unittest.TestCase):
         raise RuntimeError("server did not start")
 
     @classmethod
-    def tearDownClass(cls):
+    def stop_server(cls):
         cls.server.terminate()
         cls.server.wait()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stop_server()
         cls.tmp.cleanup()
+
+    def question(self, qid):
+        with urllib.request.urlopen(BASE + "/questions?status=all&limit=1000") as r:
+            return next(q for q in json.load(r) if q["id"] == qid)
 
     def ask(self, *args, stdin=""):
         return subprocess.run([sys.executable, str(ROOT / "bin/ask"), *args], env=self.env,
@@ -132,6 +147,62 @@ class E2E(unittest.TestCase):
         statuses = [get(wrong) for _ in range(21)]
         self.assertEqual((statuses[19], statuses[20]), (401, 429))  # 20 wrong codes, then locked out
         self.assertEqual(get(pairing["code"]), 429)  # even the right code waits out the lockout
+
+    def test_agent_waiting_and_delivery(self):
+        out = {}
+        t = threading.Thread(target=lambda: out.update(r=self.ask("-t", "Alive?", "-f", "w")))
+        t.start()
+        time.sleep(3)  # longer than the 2 s grace, so only the open long-poll keeps it "waiting"
+        with urllib.request.urlopen(BASE + "/questions") as r:
+            q = next(q for q in json.load(r) if q["title"] == "Alive?")
+        self.assertTrue(q["agent_waiting"])
+        self.assertIsNone(q["delivered_at"])
+        post(f"/questions/{q['id']}/answer", {"answer": "yes"})
+        t.join()
+        self.assertIsNotNone(self.question(q["id"])["delivered_at"])
+
+        qid = self.ask("-t", "Nobody home", "--no-wait", "").stdout.strip()
+        time.sleep(3)
+        self.assertFalse(self.question(qid)["agent_waiting"])  # no long-poll and grace passed
+        post(f"/questions/{qid}/answer", {"answer": "late"})
+        self.assertIsNone(self.question(qid)["delivered_at"])  # the agent never picked it up
+
+    def test_urgent_sorts_first(self):
+        normal = self.ask("-t", "Normal", "--no-wait", "").stdout.strip()
+        urgent = self.ask("-t", "Urgent", "--urgent", "--no-wait", "").stdout.strip()
+        with urllib.request.urlopen(BASE + "/questions") as r:
+            ids = [q["id"] for q in json.load(r)]
+        self.assertLess(ids.index(urgent), ids.index(normal))
+        self.assertTrue(self.question(urgent)["urgent"])
+        for qid in (normal, urgent):
+            self.ask("--cancel", qid)
+
+    def test_devices_validation(self):
+        self.assertEqual(post("/devices", {"token": "ab" * 32, "sandbox": True})[0], 204)
+        self.assertEqual(post("/devices", {"token": "not-hex", "sandbox": True})[0], 422)
+
+    def test_retention_prunes_old_closed_items(self):
+        old = time.time() - 40 * 86400
+        pending = self.ask("-t", "Old but open", "--no-wait", "").stdout.strip()
+        closed = self.ask("-t", "Old and closed", "--no-wait", "").stdout.strip()
+        post(f"/questions/{closed}/answer", {"answer": "x"})
+        self.ask("-u", "Old update", "")
+        conn = sqlite3.connect(self.env["AGENT_ASK_DB"])
+        with conn:
+            conn.execute("UPDATE questions SET created_at = ?, closed_at = ? WHERE id IN (?, ?)",
+                         (old, old, pending, closed))
+            conn.execute("UPDATE questions SET closed_at = NULL WHERE id = ?", (pending,))
+            conn.execute("UPDATE updates SET created_at = ? WHERE title = 'Old update'", (old,))
+        conn.close()
+        self.stop_server()
+        self.start_server()  # pruning runs at startup, then hourly
+        with urllib.request.urlopen(BASE + "/questions?status=all&limit=1000") as r:
+            ids = [q["id"] for q in json.load(r)]
+        self.assertIn(pending, ids)
+        self.assertNotIn(closed, ids)
+        with urllib.request.urlopen(BASE + "/updates") as r:
+            self.assertNotIn("Old update", [u["title"] for u in json.load(r)])
+        self.ask("--cancel", pending)
 
     def test_validation(self):
         self.assertEqual(post("/questions", {"source": "x", "title": ""})[0], 422)
