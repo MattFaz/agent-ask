@@ -87,7 +87,7 @@ extension ContentView {
 
     @ViewBuilder var banner: some View {
         if store.baseURL == nil {
-            Banner(text: "Set the server address and pairing code in Settings.")
+            Banner(text: "Set the server address and token in Settings.")
         } else if !store.serverUp {
             Banner(text: "Cannot reach \(store.serverURL): \(store.connectionError ?? "no response")")
         } else if let err = store.lastError {

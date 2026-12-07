@@ -12,14 +12,30 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-BASE = os.environ.get("AGENT_ASK_URL", f"http://127.0.0.1:{os.environ.get('AGENT_ASK_PORT', '7317')}")
+CONFIG = Path("~/.agent-ask").expanduser()
+
+
+def setting(env: str, file: str, default: str = "") -> str:
+    """An environment variable, else a file in ~/.agent-ask, else the default."""
+    if value := os.environ.get(env, "").strip():
+        return value
+    try:
+        return (CONFIG / file).read_text().strip() or default
+    except OSError:
+        return default
+
+
+BASE = setting("AGENT_ASK_URL", "url", f"http://127.0.0.1:{os.environ.get('AGENT_ASK_PORT', '7317')}").rstrip("/")
+TOKEN = setting("AGENT_ASK_TOKEN", "token")
 POLL = 50  # seconds per long-poll request, kept under any 60 s HTTP timeout
 
 
 def call(method: str, path: str, data: dict | None = None, timeout: float = 10) -> dict:
     body = json.dumps(data).encode() if data is not None else None
-    req = urllib.request.Request(BASE + path, data=body, method=method, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}
+    req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
     deadline = time.time() + 15
     while True:
         try:

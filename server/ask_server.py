@@ -25,10 +25,8 @@ from pydantic import BaseModel, Field, model_validator
 DB_PATH = Path(os.environ.get("AGENT_ASK_DB", "~/.agent-ask/asks.db")).expanduser()
 PORT = int(os.environ.get("AGENT_ASK_PORT", "7317"))
 HOST = os.environ.get("AGENT_ASK_HOST", "0.0.0.0")  # 127.0.0.1 turns off LAN access
-CODE_PATH = DB_PATH.parent / "pairing-code"
-LOCAL_CLIENTS = {"127.0.0.1", "::1"}
-MAX_FAILURES = 20  # wrong codes per client IP before it is locked out
-LOCKOUT_SECONDS = 600
+PUBLIC_URL = os.environ.get("AGENT_ASK_PUBLIC_URL", "")  # the address clients use, e.g. behind a reverse proxy
+TOKEN_PATH = DB_PATH.parent / "token"
 MAX_WAIT = 120  # seconds one long-poll request can hold open
 # An agent counts as waiting while a long-poll is open, or if it polled within this many seconds.
 WAITING_GRACE = float(os.environ.get("AGENT_ASK_WAITING_GRACE", "90"))
@@ -120,31 +118,26 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="agent-ask", lifespan=lifespan)
 
 
-def pairing_code() -> str:
-    if not CODE_PATH.exists():
-        CODE_PATH.write_text(f"{secrets.randbelow(10**6):06d}")
-        CODE_PATH.chmod(0o600)
-    return CODE_PATH.read_text().strip()
+def load_token() -> str:
+    if token := os.environ.get("AGENT_ASK_TOKEN", "").strip():
+        return token
+    if not TOKEN_PATH.exists():
+        TOKEN_PATH.touch(mode=0o600)
+        TOKEN_PATH.write_text(secrets.token_urlsafe(32))
+    return TOKEN_PATH.read_text().strip()
 
 
-CODE = pairing_code()
-failures: dict[str, tuple[int, float]] = {}  # client IP -> (wrong codes, time of first one)
+TOKEN = load_token()
+if len(TOKEN) < 32:
+    raise SystemExit("agent-ask: the token must be at least 32 characters")
 
 
 @app.middleware("http")
-async def require_code_off_this_mac(request: Request, call_next):
-    ip = request.client.host if request.client else ""
-    if ip in LOCAL_CLIENTS:
-        return await call_next(request)
-    count, since = failures.get(ip, (0, time.time()))
-    if time.time() - since > LOCKOUT_SECONDS:
-        count, since = 0, time.time()
-    if count >= MAX_FAILURES:
-        return JSONResponse({"detail": "too many wrong pairing codes, try again later"}, status_code=429)
-    if not secrets.compare_digest(request.headers.get("x-agent-ask-code", ""), CODE):
-        failures[ip] = (count + 1, since)
-        return JSONResponse({"detail": "wrong or missing pairing code"}, status_code=401)
-    failures.pop(ip, None)
+async def require_token(request: Request, call_next):
+    # Every client needs the token, even on localhost: behind a reverse proxy, internet traffic arrives from localhost.
+    # A 32-byte random token cannot be guessed, so there is no lockout, which would let one client lock out everyone.
+    if not secrets.compare_digest(request.headers.get("authorization", ""), f"Bearer {TOKEN}"):
+        return JSONResponse({"detail": "wrong or missing token"}, status_code=401)
     return await call_next(request)
 
 
@@ -156,17 +149,15 @@ def sh(*cmd: str) -> str:
 
 
 @app.get("/pairing")
-def pairing(request: Request) -> dict:
-    """What a phone needs to connect. Only answers on this Mac, so the code never leaves it this way."""
-    if request.client is None or request.client.host not in LOCAL_CLIENTS:
-        raise HTTPException(403, "pairing details are only available on this Mac")
-    urls = []
+def pairing() -> dict:
+    """The addresses a phone can use. The token is not here: every caller already has it."""
+    urls = [PUBLIC_URL] if PUBLIC_URL else []
     if HOST != "127.0.0.1":
         if name := sh("scutil", "--get", "LocalHostName"):
             urls.append(f"http://{name}.local:{PORT}")
         if ip := sh("ipconfig", "getifaddr", "en0"):
             urls.append(f"http://{ip}:{PORT}")
-    return {"code": CODE, "lan": HOST != "127.0.0.1", "urls": urls, "push": push.enabled}
+    return {"urls": urls, "push": push.enabled}
 
 
 class Push:

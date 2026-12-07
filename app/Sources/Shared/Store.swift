@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Security
 import UserNotifications
 
 struct Question: Codable, Identifiable, Equatable {
@@ -52,12 +53,34 @@ enum Tab: String, CaseIterable {
     case updates = "Updates"
 }
 
-/// What the Mac server reports for pairing a phone. Only served to clients on the Mac itself.
+/// The addresses the server reports for connecting a phone.
 struct Pairing: Codable {
-    let code: String
-    let lan: Bool
     let urls: [String]
 }
+
+#if os(iOS)
+/// Keeps the server token in the Keychain, because the token guards a server that can face the internet.
+enum Keychain {
+    private static let item: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                              kSecAttrService as String: "agent-ask", kSecAttrAccount as String: "token"]
+
+    static func read() -> String? {
+        var out: CFTypeRef?
+        let query = item.merging([kSecReturnData as String: true]) { $1 }
+        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess, let data = out as? Data else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func save(_ value: String) {
+        SecItemDelete(item as CFDictionary)
+        guard !value.isEmpty else { return }
+        // AfterFirstUnlock, so answering from a push alert works while the phone is locked.
+        let attrs = item.merging([kSecValueData as String: Data(value.utf8),
+                                  kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock]) { $1 }
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+}
+#endif
 
 struct ServerError: LocalizedError {
     let message: String
@@ -70,16 +93,25 @@ final class Store {
     static let shared = Store()
 
     #if os(macOS)
-    var serverURL = ProcessInfo.processInfo.environment["AGENT_ASK_URL"] ?? "http://127.0.0.1:7317"
-    var pairingCode = ""  // the Mac talks to the server on localhost, which needs no code
+    // Read like `ask` reads them, on each use, so the app and the CLI always use the same server.
+    var serverURL: String { Self.setting("AGENT_ASK_URL", file: "url", default: "http://127.0.0.1:7317") }
+    var token: String { Self.setting("AGENT_ASK_TOKEN", file: "token") }
     var pairing: Pairing?
+
+    /// An environment variable, else a file in ~/.agent-ask, else the default.
+    private static func setting(_ env: String, file: String, default fallback: String = "") -> String {
+        if let value = ProcessInfo.processInfo.environment[env], !value.isEmpty { return value }
+        let url = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".agent-ask/\(file)")
+        let value = (try? String(contentsOf: url, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value, !value.isEmpty else { return fallback }
+        return value
+    }
     #else
-    // shortcut: the pairing code sits in UserDefaults, fine for a LAN-only code; move it to the Keychain if it ever guards more.
     var serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? "" {
         didSet { UserDefaults.standard.set(serverURL, forKey: "serverURL") }
     }
-    var pairingCode = UserDefaults.standard.string(forKey: "pairingCode") ?? "" {
-        didSet { UserDefaults.standard.set(pairingCode, forKey: "pairingCode") }
+    var token = Keychain.read() ?? "" {
+        didSet { Keychain.save(token) }
     }
     #endif
 
@@ -112,14 +144,17 @@ final class Store {
     var selected: Question? { pending.first { $0.id == selection } }
     var selectedHistory: Question? { history.first { $0.id == historySelection } }
 
-    /// The server address with `http://` added if the user typed only a host and port.
+    /// The server address with `https://` added if the user typed only a host. A LAN address needs `http://` typed.
     var baseURL: URL? {
         let text = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        return URL(string: text.contains("://") ? text : "http://\(text)")
+        return URL(string: text.contains("://") ? text : "https://\(text)")
     }
 
     private init() {
+        #if os(iOS)
+        UserDefaults.standard.removeObject(forKey: "pairingCode")  // replaced by the token in the Keychain
+        #endif
         Task { await pollForever() }
     }
 
@@ -138,7 +173,7 @@ final class Store {
         req.httpMethod = method
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !pairingCode.isEmpty { req.setValue(pairingCode, forHTTPHeaderField: "X-Agent-Ask-Code") }
+        if !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         if let body { req.httpBody = try JSONEncoder().encode(body) }
         return req
     }
