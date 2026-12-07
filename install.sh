@@ -1,5 +1,6 @@
 #!/bin/zsh
 # Installs agent-ask: the server as a launchd agent, the `ask` CLI, the Claude Code skill, and the menu bar app.
+# To use a server on another host instead, run: AGENT_ASK_URL=https://ask.example.com AGENT_ASK_TOKEN=<token> ./install.sh
 # Safe to run again after changes.
 set -euo pipefail
 
@@ -9,6 +10,15 @@ PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 UV="$(command -v uv)"
 mkdir -p "$HOME/.agent-ask" "$HOME/.local/bin" "$HOME/.claude/skills" "$HOME/Applications" "$HOME/Library/LaunchAgents"
 
+if [ -n "${AGENT_ASK_URL:-}" ]; then
+  [ -n "${AGENT_ASK_TOKEN:-}" ] || { echo "Set AGENT_ASK_TOKEN to the token of the server at $AGENT_ASK_URL." >&2; exit 1; }
+  echo "Server: $AGENT_ASK_URL (no local server)"
+  launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  # The CLI and the app read these files, so agents and the app need no environment variables.
+  (umask 077; printf '%s\n' "$AGENT_ASK_URL" > "$HOME/.agent-ask/url"; printf '%s\n' "$AGENT_ASK_TOKEN" > "$HOME/.agent-ask/token")
+else
+rm -f "$HOME/.agent-ask/url"
 echo "Server: launchd agent $LABEL"
 # Pass server variables set for this install on to launchd, for example AGENT_ASK_RETENTION_DAYS=90 ./install.sh
 ENV_XML=""
@@ -36,6 +46,7 @@ launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
 # bootout returns before the job is gone, and bootstrap fails while it still exists.
 for _ in {1..50}; do launchctl print "gui/$(id -u)/$LABEL" &>/dev/null || break; sleep 0.1; done
 launchctl bootstrap "gui/$(id -u)" "$PLIST"
+fi
 
 echo "CLI: $HOME/.local/bin/ask"
 ln -sf "$ROOT/bin/ask" "$HOME/.local/bin/ask"

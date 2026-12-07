@@ -4,7 +4,7 @@ agent-ask is a question queue between AI agents and you. An agent runs `ask` wit
 
 Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent.
 
-An iPhone app shows the same questions and updates over your local network.
+An iPhone app shows the same questions and updates. The server can run on your Mac, or in a container on another host, for example a NAS.
 
 Each question has its own id, and each answer goes to that id. Answers do not get mixed up, even with many agents asking at the same time.
 
@@ -23,10 +23,10 @@ There are four parts:
 
 - `bin/ask` is a Python CLI with no dependencies. It sends a question and waits for the answer.
 - `server/ask_server.py` is a FastAPI server that stores questions in SQLite. It listens on port 7317.
-- `app/` holds two SwiftUI apps that share their views. The macOS menu bar app shows pending questions and sends a notification for each new one. The iOS app connects to the Mac over your local network.
+- `app/` holds two SwiftUI apps that share their views. The macOS menu bar app shows pending questions and sends a notification for each new one. The iOS app connects to the server over your local network or the internet.
 - `skill/SKILL.md` is a Claude Code skill that teaches agents how to use `ask`.
 
-The server runs as a launchd agent, so it starts at login and restarts after a crash. Agents do not depend on the app. If you quit the app, questions wait in the queue until you open it again.
+By default, the server runs on your Mac as a launchd agent, so it starts at login and restarts after a crash. To run it on another host, see [Run the server on another host](#run-the-server-on-another-host). Agents do not depend on the app. If you quit the app, questions wait in the queue until you open it again.
 
 ## Requirements
 
@@ -60,6 +60,33 @@ The script does these steps:
 The first time the app runs, macOS asks for permission to show notifications. To start the app at login, open its menu bar menu and turn on Open at Login.
 
 You can run `./install.sh` again at any time, for example after you change the code.
+
+## Run the server on another host
+
+Run the server on another host if your Mac cannot accept connections from the iPhone, for example because a work VPN blocks LAN access. The `Dockerfile` builds an image of the server only.
+
+1. On the host, set `AGENT_ASK_PUBLIC_URL` in `compose.yaml` to the address of your reverse proxy. Then build and start the container. The database and the token are in the `agent-ask-data` volume.
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+2. Put a reverse proxy with TLS in front of port 7317, for example Caddy. The token goes in a header on every request, so do not expose the server to the internet over plain HTTP.
+3. Get the token. The server makes a random token on its first start.
+
+   ```bash
+   docker exec agent-ask cat /data/token
+   ```
+
+4. On the Mac, run the installer with the server address and the token. The installer does not install a local server. It writes the address and the token to `~/.agent-ask/url` and `~/.agent-ask/token`, where the CLI and the app read them.
+
+   ```bash
+   AGENT_ASK_URL=https://ask.example.com AGENT_ASK_TOKEN=<token> ./install.sh
+   ```
+
+5. On the iPhone, enter the same address and token in Settings.
+
+The container runs as user 1000. If you mount a host folder at `/data` instead of a volume, make sure that user 1000 can write to it, or add `--user` with a user that can. For push notifications, put `apns.json` and the `.p8` key in `/data`, and set `key_path` to the path inside the container, for example `/data/AuthKey_ABC123DEFG.p8`.
 
 ## Ask a question
 
@@ -105,7 +132,7 @@ You can also answer from the notification. Choices show as buttons, and Reply le
 
 ## iPhone app
 
-The iPhone app connects to the server on your Mac over your local network. It shows the same Pending, History, and Timeline tabs.
+The iPhone app connects to the server on your Mac over your local network, or to a server on another host. It shows the same Pending, History, and Timeline tabs.
 
 To install it on your iPhone, do these steps on the Mac:
 
@@ -120,7 +147,7 @@ To install it on your iPhone, do these steps on the Mac:
 
 3. In Xcode, select the AgentAskiOS scheme and your iPhone, then click Run.
 
-To connect the app, open the Agent Ask menu in the Mac menu bar. It shows the iPhone address, for example `http://Your-Mac.local:7317`, and a 6-digit pairing code. On the iPhone, enter both in Settings, then tap Test Connection.
+To connect the app, open the Agent Ask menu in the Mac menu bar. It shows the iPhone address, for example `http://Your-Mac.local:7317`, and has a Copy Token item. On the iPhone, enter the address and the token in Settings, then tap Test Connection. For a LAN address, type the `http://`. If you type only a host name, the app uses `https://`.
 
 The first time the iPhone app connects, iOS asks for permission to use the local network. Allow it. If the macOS firewall is on, macOS can also ask to allow incoming connections for `python3`. Allow that too.
 
@@ -144,10 +171,10 @@ The server sends each new question to the iPhone through the Apple Push Notifica
    ```
 
    The `topic` is the bundle ID of the iPhone app. If you changed the bundle ID, use your bundle ID.
-4. Restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`.
+4. Restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`. For a container, run `docker restart agent-ask`.
 5. Open the iPhone app and allow notifications. The app sends its device token to the server.
 
-The push still goes through Apple, so the Mac needs internet access. The iPhone does not need to be on the same network to get the alert, but it must be on the same network to answer.
+The push goes through Apple, so the server host needs internet access. The iPhone gets the alert on any network. To answer, the iPhone must reach the server.
 
 ## CLI reference
 
@@ -192,7 +219,7 @@ For other agent tools, copy the text of `skill/SKILL.md` into their instructions
 
 ## HTTP API
 
-The CLI and the app use this API. You can call it directly from any language.
+The CLI and the app use this API. You can call it directly from any language. Every request must send the token in the header `Authorization: Bearer <token>`.
 
 | Method and path | Purpose |
 |-|-|
@@ -204,7 +231,7 @@ The CLI and the app use this API. You can call it directly from any language.
 | `POST /updates` | Post a status update. Body: `{"source", "title", "body"}`. |
 | `GET /updates?source=NAME&limit=500` | List updates, newest first. `source` is optional. |
 | `POST /devices` | Register an iPhone for push. Body: `{"token", "sandbox"}`. The app calls this itself. |
-| `GET /pairing` | The pairing code, the LAN addresses, and whether push is on. Answers only on the Mac itself. |
+| `GET /pairing` | The addresses for the iPhone app and whether push is on. |
 
 A question also has these fields: `agent_waiting` is true while a long-poll is open or the agent polled in the last 90 seconds. `last_seen` and `delivered_at` are Unix times.
 
@@ -217,28 +244,30 @@ While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 | `AGENT_ASK_PORT` | Server, CLI | `7317` |
 | `AGENT_ASK_HOST` | Server | `0.0.0.0` (all networks). Set `127.0.0.1` to turn off LAN access. |
 | `AGENT_ASK_DB` | Server | `~/.agent-ask/asks.db` |
-| `AGENT_ASK_URL` | CLI, app | `http://127.0.0.1:7317` |
+| `AGENT_ASK_URL` | CLI, app | The contents of `~/.agent-ask/url`, or else `http://127.0.0.1:7317` |
+| `AGENT_ASK_TOKEN` | Server, CLI, app | The contents of `~/.agent-ask/token`. The server makes this file with a random token if it does not exist. A token must have at least 32 characters. |
+| `AGENT_ASK_PUBLIC_URL` | Server | None. The address that `GET /pairing` reports first, for example the address of your reverse proxy. |
 | `AGENT_ASK_FROM` | CLI | Name of the current folder |
 | `AGENT_ASK_RETENTION_DAYS` | Server | `30`. The server deletes answered and dismissed questions and updates older than this, at start and then every hour. It never deletes pending questions. Set `0` to keep everything. |
 | `AGENT_ASK_WAITING_GRACE` | Server | `90`. Seconds after its last poll that an agent still counts as waiting. |
 
 To set a server variable, run the installer with it, for example `AGENT_ASK_RETENTION_DAYS=90 ./install.sh`. The installer writes the variable into the launchd plist. Run the installer with the same variables each time, because it writes a new plist.
 
-The server log is at `~/.agent-ask/server.log`. The pairing code is in `~/.agent-ask/pairing-code`. To get a new code, delete that file and restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`.
+The server log is at `~/.agent-ask/server.log`. To get a new token, delete `~/.agent-ask/token` and restart the server with `launchctl kickstart -k gui/$(id -u)/io.github.mattfaz.agent-ask`. Then enter the new token on the iPhone.
 
-The app does not get variables from your shell. If you change the port, run `launchctl setenv AGENT_ASK_URL http://127.0.0.1:<port>`, then restart the app.
+The app does not get variables from your shell. It reads `~/.agent-ask/url` and `~/.agent-ask/token` each time it polls. If you change the port, write the new address to `~/.agent-ask/url`.
 
 ## Security
 
 The server listens on all networks, so the iPhone app can reach it.
 
-- Requests from the Mac itself need no code. Any process on your Mac can ask and answer questions.
-- Requests from other devices must send the 6-digit pairing code in the `X-Agent-Ask-Code` header. Without it, the server returns 401.
-- After 20 wrong codes from one address, the server blocks that address for 10 minutes.
-- The server sends the pairing code only to the Mac itself, through `GET /pairing`.
-- Traffic is plain HTTP, so other devices on the same network can read it.
+- Every request must send the token, also requests from the Mac itself. Without the correct token, the server returns 401. A reverse proxy on the same host sends requests from `127.0.0.1`, so the server does not trust that address.
+- The token is 32 random bytes, so nobody can guess it. For this reason the server does not block addresses after wrong tokens.
+- The token file has mode 600. Any process that runs as your user can read it, and so can ask and answer questions.
+- On the iPhone, the token is in the Keychain.
+- The server itself speaks plain HTTP. On a LAN, other devices on the same network can read the traffic, including the token. On the internet, put a reverse proxy with TLS in front of the server.
 
-A 6-digit code keeps out casual access on a home network. It is not strong protection on a shared or public network. On such a network, set `AGENT_ASK_HOST=127.0.0.1` in the launchd plist to turn off LAN access.
+To turn off LAN access to a server on your Mac, set `AGENT_ASK_HOST=127.0.0.1` in the launchd plist.
 
 ## Development
 

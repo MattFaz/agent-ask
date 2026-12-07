@@ -18,6 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PORT = "7399"
 BASE = f"http://127.0.0.1:{PORT}"
+TOKEN = "test-token-" + "x" * 32
+_opener = urllib.request.build_opener()
+_opener.addheaders = [("Authorization", f"Bearer {TOKEN}")]
+urllib.request.install_opener(_opener)  # every urlopen below sends the token
 
 
 def post(path, data=None):
@@ -37,7 +41,7 @@ class E2E(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.env = {**os.environ, "AGENT_ASK_PORT": PORT, "AGENT_ASK_DB": f"{cls.tmp.name}/t.db",
-                   "AGENT_ASK_WAITING_GRACE": "2"}
+                   "AGENT_ASK_WAITING_GRACE": "2", "AGENT_ASK_TOKEN": TOKEN}
         cls.start_server()
 
     @classmethod
@@ -65,8 +69,8 @@ class E2E(unittest.TestCase):
         with urllib.request.urlopen(BASE + "/questions?status=all&limit=1000") as r:
             return next(q for q in json.load(r) if q["id"] == qid)
 
-    def ask(self, *args, stdin=""):
-        return subprocess.run([sys.executable, str(ROOT / "bin/ask"), *args], env=self.env,
+    def ask(self, *args, stdin="", env=None):
+        return subprocess.run([sys.executable, str(ROOT / "bin/ask"), *args], env=env or self.env,
                               input=stdin, capture_output=True, text=True, timeout=30)
 
     def test_blocking_ask_gets_answer(self):
@@ -117,36 +121,24 @@ class E2E(unittest.TestCase):
         self.assertEqual([(u["source"], u["body"]) for u in only_a], [("bot-a", "Working on **#1**")])
         self.assertEqual(post("/updates", {"source": "x", "title": ""})[0], 422)
 
-    def test_lan_needs_pairing_code(self):
-        ip = subprocess.run(["ipconfig", "getifaddr", "en0"], capture_output=True, text=True).stdout.strip()
-        if not ip:
-            self.skipTest("no LAN address on en0")
-        with urllib.request.urlopen(BASE + "/pairing") as r:
-            pairing = json.load(r)
-        self.assertRegex(pairing["code"], r"^\d{6}$")
-        lan = f"http://{ip}:{PORT}/questions"
-
-        def get(code):
-            req = urllib.request.Request(lan, headers={"X-Agent-Ask-Code": code} if code else {})
+    def test_token_required_even_on_localhost(self):
+        def get(path, auth):
+            req = urllib.request.Request(BASE + path, headers={"Authorization": auth} if auth else {})
             try:
-                with urllib.request.urlopen(req, timeout=5) as r:
+                with urllib.request.build_opener().open(req, timeout=5) as r:  # a fresh opener, without the token
                     return r.status
             except urllib.error.HTTPError as e:
                 e.close()
                 return e.code
 
-        self.assertEqual(get(None), 401)
-        self.assertEqual(get("000000" if pairing["code"] != "000000" else "111111"), 401)
-        self.assertEqual(get(pairing["code"]), 200)
-        req = urllib.request.Request(f"http://{ip}:{PORT}/pairing", headers={"X-Agent-Ask-Code": pairing["code"]})
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            urllib.request.urlopen(req, timeout=5)
-        self.assertEqual(cm.exception.code, 403)  # the code is never handed out over the LAN
-        cm.exception.close()
-        wrong = "000000" if pairing["code"] != "000000" else "111111"
-        statuses = [get(wrong) for _ in range(21)]
-        self.assertEqual((statuses[19], statuses[20]), (401, 429))  # 20 wrong codes, then locked out
-        self.assertEqual(get(pairing["code"]), 429)  # even the right code waits out the lockout
+        for path in ("/questions", "/pairing"):
+            self.assertEqual(get(path, None), 401)
+            self.assertEqual(get(path, f"Bearer {TOKEN[:-1]}"), 401)
+            self.assertEqual(get(path, TOKEN), 401)  # the Bearer prefix is required
+            self.assertEqual(get(path, f"Bearer {TOKEN}"), 200)
+        r = self.ask("-u", "x", "", env={**self.env, "AGENT_ASK_TOKEN": "wrong"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("401", r.stderr)
 
     def test_agent_waiting_and_delivery(self):
         out = {}

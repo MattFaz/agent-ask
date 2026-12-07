@@ -53,14 +53,11 @@ struct MenuContent: View {
         }
         Divider()
         if let p = store.pairing {
-            if p.lan, let url = p.urls.first {
+            if let url = p.urls.first {
                 Text("iPhone: \(url)")
-                Text("Pairing code: \(p.code)")
                 Button("Copy iPhone Address") { copy(url) }
-                Button("Copy Pairing Code") { copy(p.code) }
-            } else {
-                Text("LAN access is off")
             }
+            Button("Copy Token") { copy(store.token) }
             Divider()
         }
         Button("Open Agent Ask") { open(nil) }.keyboardShortcut("o")

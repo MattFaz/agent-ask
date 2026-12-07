@@ -23,19 +23,18 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Server address", text: $store.serverURL, prompt: Text("http://Your-Mac.local:7317"))
+                    TextField("Server address", text: $store.serverURL, prompt: Text("https://ask.example.com"))
                         .keyboardType(.URL)
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("settings.serverURL")
-                    TextField("Pairing code", text: $store.pairingCode, prompt: Text("6-digit code"))
-                        .keyboardType(.numberPad)
-                        .accessibilityIdentifier("settings.pairingCode")
+                    SecureField("Token", text: $store.token, prompt: Text("Token"))
+                        .accessibilityIdentifier("settings.token")
                 } header: {
-                    Text("Mac server")
+                    Text("Server")
                 } footer: {
-                    Text("On your Mac, open the Agent Ask menu in the menu bar. It shows the address and the pairing code.")
+                    Text("For a server on your Mac, open the Agent Ask menu in the menu bar. It shows the address and copies the token. For a LAN address, type http:// before it.")
                 }
                 Section {
                     Button(testing ? "Testing…" : "Test Connection") { Task { await test() } }

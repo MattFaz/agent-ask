@@ -1,0 +1,17 @@
+# Runs the agent-ask server. Put your own TLS reverse proxy in front of port 7317.
+services:
+  agent-ask:
+    build: .
+    container_name: agent-ask
+    restart: unless-stopped
+    ports:
+      - "7317:7317"
+    volumes:
+      - agent-ask-data:/data  # the database, the token, and the APNs files
+    environment:
+      AGENT_ASK_PUBLIC_URL: https://ask.example.com  # the address of your reverse proxy
+      # AGENT_ASK_TOKEN: ""  # at least 32 characters. If unset, the server makes /data/token on first start.
+      # AGENT_ASK_RETENTION_DAYS: "30"
+
+volumes:
+  agent-ask-data:
