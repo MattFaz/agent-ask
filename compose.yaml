@@ -1,7 +1,8 @@
 # Runs the agent-ask server. Put your own TLS reverse proxy in front of port 7317.
 services:
   agent-ask:
-    build: .
+    image: ghcr.io/mattfaz/agent-ask:latest
+    build: .  # used only by `docker compose up --build`
     container_name: agent-ask
     restart: unless-stopped
     ports:

@@ -65,11 +65,13 @@ You can run `./install.sh` again at any time, for example after you change the c
 
 Run the server on another host if your Mac cannot accept connections from the iPhone, for example because a work VPN blocks LAN access. The `Dockerfile` builds an image of the server only.
 
-1. On the host, set `AGENT_ASK_PUBLIC_URL` in `compose.yaml` to the address of your reverse proxy. Then build and start the container. The database and the token are in the `agent-ask-data` volume.
+1. On the host, set `AGENT_ASK_PUBLIC_URL` in `compose.yaml` to the address of your reverse proxy. Then pull the image and start the container. The database and the token are in the `agent-ask-data` volume.
 
    ```bash
-   docker compose up -d --build
+   docker compose pull && docker compose up -d
    ```
+
+   GitHub Actions publishes the image to `ghcr.io/mattfaz/agent-ask` for amd64 and arm64 on each push to `main`. To update, run the same command again. To build the image on the host instead, run `docker compose up -d --build`.
 
 2. Put a reverse proxy with TLS in front of port 7317, for example Caddy. The token goes in a header on every request, so do not expose the server to the internet over plain HTTP.
 3. Get the token. The server makes a random token on its first start.
