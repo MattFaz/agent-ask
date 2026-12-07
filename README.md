@@ -63,32 +63,63 @@ You can run `./install.sh` again at any time, for example after you change the c
 
 ## Run the server on another host
 
-Run the server on another host if your Mac cannot accept connections from the iPhone, for example because a work VPN blocks LAN access. The `Dockerfile` builds an image of the server only.
+Run the server on another host if your Mac cannot accept connections from the iPhone, for example because a work VPN blocks LAN access. The host can be a NAS or any always-on machine with Docker.
 
-1. On the host, set `AGENT_ASK_PUBLIC_URL` in `compose.yaml` to the address of your reverse proxy. Then pull the image and start the container. The database and the token are in the `agent-ask-data` volume.
+GitHub Actions builds an image of the server and publishes it to `ghcr.io/mattfaz/agent-ask` on each push to `main`. The image is for amd64 and arm64. It has two tags: `latest`, and the commit SHA, which you can use to pin a version. You do not need to build anything on the host.
+
+1. On the host, copy `compose.yaml` and set `AGENT_ASK_PUBLIC_URL` to the address of your reverse proxy. Then pull the image and start the container. The database and the token are in the `agent-ask-data` volume.
 
    ```bash
    docker compose pull && docker compose up -d
    ```
 
-   GitHub Actions publishes the image to `ghcr.io/mattfaz/agent-ask` for amd64 and arm64 on each push to `main`. To update, run the same command again. To build the image on the host instead, run `docker compose up -d --build`.
+   To update the server, run the same command again. If the pull fails with `denied`, run `docker login ghcr.io` with a GitHub personal access token that has the `read:packages` scope. To build the image on the host instead, run `docker compose up -d --build` in a clone of the repo.
 
-2. Put a reverse proxy with TLS in front of port 7317, for example Caddy. The token goes in a header on every request, so do not expose the server to the internet over plain HTTP.
-3. Get the token. The server makes a random token on its first start.
+2. Put a reverse proxy with TLS in front of port 7317. The token goes in a header on every request, so do not expose the server to the internet over plain HTTP. If Caddy runs in Docker on the same network as the container, this is the complete site block, and you do not need to publish port 7317:
+
+   ```
+   ask.example.com {
+       reverse_proxy agent-ask:7317
+   }
+   ```
+
+   A Cloudflare proxy in front of Caddy also works.
+
+3. Get the token. If you do not set `AGENT_ASK_TOKEN` in `compose.yaml`, the server makes a random token on its first start:
 
    ```bash
    docker exec agent-ask cat /data/token
    ```
 
-4. On the Mac, run the installer with the server address and the token. The installer does not install a local server. It writes the address and the token to `~/.agent-ask/url` and `~/.agent-ask/token`, where the CLI and the app read them.
+   To choose the token yourself, set `AGENT_ASK_TOKEN` to at least 32 characters, for example the output of `openssl rand -hex 32`.
+
+4. On the Mac, run the installer with the server address and the token. The installer stops the local server if there is one. It writes the address and the token to `~/.agent-ask/url` and `~/.agent-ask/token`, where the CLI and the app read them.
 
    ```bash
    AGENT_ASK_URL=https://ask.example.com AGENT_ASK_TOKEN=<token> ./install.sh
    ```
 
-5. On the iPhone, enter the same address and token in Settings.
+5. On the iPhone, enter the same address and token in Settings, then tap Test Connection. Build the iPhone app from the same commit as the server. Builds from before the token change send a pairing code, and the server rejects them.
 
-The container runs as user 1000. If you mount a host folder at `/data` instead of a volume, make sure that user 1000 can write to it, or add `--user` with a user that can. For push notifications, put `apns.json` and the `.p8` key in `/data`, and set `key_path` to the path inside the container, for example `/data/AuthKey_ABC123DEFG.p8`.
+The container runs as user 1000. If you mount a host folder at `/data` instead of a volume, user 1000 must own it, and also every file that you copy into it later. Run `sudo chown -R 1000:1000 <folder>` after each copy. If the server cannot write to the folder, it stops with `unable to open database file`. You can also add `user:` to the service with a user that can write to the folder. The image ignores `PUID` and `PGID`.
+
+For push notifications, put `apns.json` and the `.p8` key in `/data`, and set `key_path` to the path inside the container, for example `/data/AuthKey_ABC123DEFG.p8`. Restart the container, then open the iPhone app once, so that it sends its device token to the new server.
+
+If the reverse proxy logs `no such host` or `connection refused` for `agent-ask`, the container is stopped or restarting. Run `docker logs agent-ask` to see the error.
+
+### Move from a server on your Mac
+
+To keep your questions, updates, and push configuration, do these steps before step 4:
+
+1. Stop the local server, so that SQLite writes all changes into `asks.db`:
+
+   ```bash
+   launchctl bootout gui/$(id -u)/io.github.mattfaz.agent-ask
+   ```
+
+2. Copy `~/.agent-ask/asks.db`, `~/.agent-ask/apns.json`, and the `.p8` key to the folder or volume that the container mounts at `/data`.
+3. In the copied `apns.json`, set `key_path` to the path inside the container.
+4. Run `chown` on the copied files if you use a host folder, then run `docker restart agent-ask`.
 
 ## Ask a question
 

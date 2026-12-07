@@ -41,7 +41,8 @@ class E2E(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.env = {**os.environ, "AGENT_ASK_PORT": PORT, "AGENT_ASK_DB": f"{cls.tmp.name}/t.db",
-                   "AGENT_ASK_WAITING_GRACE": "2", "AGENT_ASK_TOKEN": TOKEN}
+                   "AGENT_ASK_WAITING_GRACE": "2", "AGENT_ASK_TOKEN": TOKEN,
+                   "AGENT_ASK_URL": f"http://127.0.0.1:{PORT}"}  # else the CLI uses ~/.agent-ask/url
         cls.start_server()
 
     @classmethod

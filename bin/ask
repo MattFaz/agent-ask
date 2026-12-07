@@ -34,7 +34,8 @@ POLL = 50  # seconds per long-poll request, kept under any 60 s HTTP timeout
 
 def call(method: str, path: str, data: dict | None = None, timeout: float = 10) -> dict:
     body = json.dumps(data).encode() if data is not None else None
-    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}"}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}",
+               "User-Agent": "agent-ask-cli/1"}  # Cloudflare blocks the default Python-urllib agent (error 1010)
     req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
     deadline = time.time() + 15
     while True:
