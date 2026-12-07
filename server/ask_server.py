@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import time
 from pathlib import Path
+from typing import Annotated
 
 from contextlib import asynccontextmanager
 from urllib.parse import quote
@@ -40,6 +41,7 @@ MAX_ATTACHMENT = 10 * 1024 * 1024  # bytes per file
 
 waiters: dict[str, asyncio.Event] = {}
 listening: dict[str, int] = {}  # question id -> long-polls open right now
+watching: dict[str, int] = {}  # channel reader -> inbox long-polls open right now
 loop: asyncio.AbstractEventLoop | None = None
 
 
@@ -80,15 +82,33 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_updates ON updates(created_at)")
         conn.execute(
-            """CREATE TABLE IF NOT EXISTS messages (
-                id TEXT PRIMARY KEY,
-                source TEXT NOT NULL,
-                body TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                read_at REAL
+            """CREATE TABLE IF NOT EXISTS channels (
+                name TEXT PRIMARY KEY,
+                description TEXT NOT NULL,
+                created_at REAL NOT NULL
             )"""
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages ON messages(source, read_at)")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS channel_messages (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_channel_messages ON channel_messages(channel, seq)")
+        # One row per agent and channel. cursor is the seq of the last message that the agent received.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS channel_readers (
+                reader TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                name TEXT NOT NULL,
+                cursor INTEGER NOT NULL,
+                last_seen REAL NOT NULL,
+                PRIMARY KEY (reader, channel)
+            )"""
+        )
+        conn.execute("DROP TABLE IF EXISTS messages")  # the per-agent messages that channels replace
         conn.execute(
             """CREATE TABLE IF NOT EXISTS attachments (
                 id TEXT PRIMARY KEY,
@@ -111,13 +131,14 @@ def init_db() -> None:
         for table, new in [("questions", [("recommended", "TEXT"), ("urgent", "INTEGER NOT NULL DEFAULT 0"),
                                           ("last_seen", "REAL"), ("delivered_at", "REAL"), ("link", "TEXT"),
                                           ("default_answer", "TEXT"), ("deadline", "REAL"),
-                                          ("auto", "INTEGER NOT NULL DEFAULT 0"), ("session", "TEXT")]),
-                           ("updates", [("notify", "INTEGER NOT NULL DEFAULT 0"), ("link", "TEXT"),
-                                        ("session", "TEXT")])]:
+                                          ("auto", "INTEGER NOT NULL DEFAULT 0")]),
+                           ("updates", [("notify", "INTEGER NOT NULL DEFAULT 0"), ("link", "TEXT")])]:
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
             for col, kind in new:
                 if col not in cols:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
+            if "session" in cols:  # used only by the per-agent messages
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN session")
 
 
 init_db()
@@ -131,7 +152,8 @@ def prune() -> int:
     with db() as conn:
         n = conn.execute("DELETE FROM questions WHERE status != 'pending' AND closed_at < ?", (cutoff,)).rowcount
         n += conn.execute("DELETE FROM updates WHERE created_at < ?", (cutoff,)).rowcount
-        n += conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,)).rowcount
+        n += conn.execute("DELETE FROM channel_messages WHERE created_at < ?", (cutoff,)).rowcount
+        conn.execute("DELETE FROM channel_readers WHERE last_seen < ?", (cutoff,))
         conn.execute("DELETE FROM attachments WHERE question_id NOT IN (SELECT id FROM questions)")
     return n
 
@@ -277,6 +299,8 @@ push = Push()
 
 LINK = r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$"  # any URL scheme: https, a terminal's own scheme, file
 CLIENT_ID = "^[0-9a-f]{8,32}$"
+CHANNEL = "^[a-z0-9][a-z0-9_-]{0,39}$"
+ChannelName = Annotated[str, Field(pattern=CHANNEL)]
 
 
 class NewAttachment(BaseModel):
@@ -309,7 +333,6 @@ class NewQuestion(BaseModel):
     link: str | None = Field(default=None, max_length=2000, pattern=LINK)
     default_answer: str | None = Field(default=None, min_length=1, max_length=200_000)
     deadline_in: float | None = Field(default=None, gt=0, le=30 * 86400)  # seconds from now
-    session: str | None = Field(default=None, max_length=200)
     attachments: list[NewAttachment] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
@@ -328,16 +351,28 @@ class NewUpdate(BaseModel):
     body: str = Field(default="", max_length=200_000)
     notify: bool = False
     link: str | None = Field(default=None, max_length=2000, pattern=LINK)
-    session: str | None = Field(default=None, max_length=200)
 
 
-class NewMessage(BaseModel):
-    source: str = Field(min_length=1, max_length=200)
+class NewChannel(BaseModel):
+    name: ChannelName
+    description: str = Field(default="", max_length=2000)
+
+
+class NewChannelMessage(BaseModel):
     body: str = Field(min_length=1, max_length=20_000)
 
 
-class ReadMessages(BaseModel):
-    ids: list[str] = Field(max_length=1000)
+class Inbox(BaseModel):
+    reader: str = Field(min_length=1, max_length=200)  # one agent: its Claude Code session id, or its name
+    name: str = Field(min_length=1, max_length=200)  # the agent's name, which the app shows
+    channels: list[ChannelName] = Field(default_factory=list, max_length=20)
+    wait: int = Field(default=0, ge=0, le=MAX_WAIT)
+    keep_name: bool = False  # the name is only for new channels: the inbox hook knows only the folder name
+
+
+class InboxAck(BaseModel):
+    reader: str = Field(min_length=1, max_length=200)
+    cursors: dict[ChannelName, int]  # channel -> the seq of the last message that the agent received
 
 
 class Device(BaseModel):
@@ -387,7 +422,7 @@ def get_row(qid: str) -> dict:
 
 
 def wake(qid: str) -> None:
-    """Ends the open long-polls for a question. Safe from any thread: sync endpoints run in a thread pool."""
+    """Ends the open long-polls that wait on a key (a question id, or #inbox). Safe from any thread: sync endpoints run in a thread pool."""
     def set_event() -> None:
         if ev := waiters.pop(qid, None):
             ev.set()
@@ -428,10 +463,10 @@ def create(q: NewQuestion, background: BackgroundTasks) -> dict:
     with db() as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO questions (id, source, title, body, choices, re, recommended, urgent, status, "
-            "created_at, last_seen, link, default_answer, deadline, session) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            "created_at, last_seen, link, default_answer, deadline) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
             (qid, q.source, q.title, q.body, json.dumps(q.choices), q.re, q.recommended, q.urgent, now, now,
-             q.link, q.default_answer, now + q.deadline_in if q.deadline_in else None, q.session),
+             q.link, q.default_answer, now + q.deadline_in if q.deadline_in else None),
         )
         if cur.rowcount:
             conn.executemany(
@@ -577,9 +612,9 @@ def create_update(u: NewUpdate, background: BackgroundTasks) -> dict:
     uid = u.id or secrets.token_hex(4)
     with db() as conn:
         cur = conn.execute(
-            "INSERT OR IGNORE INTO updates (id, source, title, body, notify, link, session, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (uid, u.source, u.title, u.body, u.notify, u.link, u.session, time.time()),
+            "INSERT OR IGNORE INTO updates (id, source, title, body, notify, link, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (uid, u.source, u.title, u.body, u.notify, u.link, time.time()),
         )
         row = update_dict(conn.execute("SELECT * FROM updates WHERE id = ?", (uid,)).fetchone())
     if not cur.rowcount:  # the same request again, after its response got lost
@@ -609,45 +644,132 @@ def list_updates(
         return [update_dict(r) for r in conn.execute(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
 
 
-@app.post("/messages", status_code=201)
-def create_message(m: NewMessage) -> dict:
-    """A message from the user to an agent. The agent gets it the next time it calls `ask`."""
-    mid = secrets.token_hex(4)
+# Channels: the user posts to a channel, and every agent that follows it gets each message.
+
+def channel_dicts(where: str = "", args: tuple = ()) -> list[dict]:
+    """Channels with the agents that follow them. unread counts the messages that an agent did not receive."""
     with db() as conn:
-        conn.execute("INSERT INTO messages (id, source, body, created_at) VALUES (?, ?, ?, ?)",
-                     (mid, m.source, m.body, time.time()))
-        return dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
+        chans = {r["name"]: {**dict(r), "readers": []} for r in conn.execute(
+            "SELECT c.*, (SELECT MAX(created_at) FROM channel_messages m WHERE m.channel = c.name) AS last_message_at "
+            f"FROM channels c {where} ORDER BY c.name", args)}
+        for r in conn.execute("SELECT r.*, (SELECT COUNT(*) FROM channel_messages m WHERE m.channel = r.channel "
+                              "AND m.seq > r.cursor) AS unread FROM channel_readers r ORDER BY r.last_seen DESC"):
+            if c := chans.get(r["channel"]):
+                c["readers"].append({"reader": r["reader"], "name": r["name"], "last_seen": r["last_seen"],
+                                     "unread": r["unread"], "watching": watching.get(r["reader"], 0) > 0})
+    return list(chans.values())
 
 
-@app.get("/messages")
-def list_messages(
-    source: str | None = Query(default=None, max_length=200),
-    session: str | None = Query(default=None, max_length=200),
-    unread: bool = False,
-    limit: int = Query(default=500, ge=1, le=5000),
-) -> list[dict]:
-    """Messages, newest first. `session` selects the messages to every source that this session used."""
-    where, args = [], []
-    if source:
-        where.append("source = ?")
-        args.append(source)
-    if session:
-        where.append("source IN (SELECT source FROM questions WHERE session = ? "
-                     "UNION SELECT source FROM updates WHERE session = ?)")
-        args += [session, session]
-    if unread:
-        where.append("read_at IS NULL")
-    sql = "SELECT * FROM messages" + (" WHERE " + " AND ".join(where) if where else "")
+def get_channel(name: str) -> dict:
+    if not (c := channel_dicts("WHERE c.name = ?", (name,))):
+        raise HTTPException(404, f"no channel named {name}. The user creates channels in the app.")
+    return c[0]
+
+
+@app.get("/channels")
+def list_channels() -> list[dict]:
+    return channel_dicts()
+
+
+@app.post("/channels", status_code=201)
+def create_channel(c: NewChannel) -> dict:
     with db() as conn:
-        return [dict(r) for r in conn.execute(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
+        cur = conn.execute("INSERT OR IGNORE INTO channels (name, description, created_at) VALUES (?, ?, ?)",
+                           (c.name, c.description, time.time()))
+    if not cur.rowcount:
+        raise HTTPException(409, f"a channel named {c.name} already exists")
+    return get_channel(c.name)
 
 
-@app.post("/messages/read", status_code=204)
-def read_messages(r: ReadMessages) -> None:
-    """The agent got these messages. A separate call, so a lost response cannot lose a message."""
+@app.delete("/channels/{name}", status_code=204)
+def delete_channel(name: str) -> None:
     with db() as conn:
-        conn.executemany("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL",
-                         [(time.time(), mid) for mid in r.ids])
+        if not conn.execute("DELETE FROM channels WHERE name = ?", (name,)).rowcount:
+            raise HTTPException(404, f"no channel named {name}")
+        conn.execute("DELETE FROM channel_messages WHERE channel = ?", (name,))
+        conn.execute("DELETE FROM channel_readers WHERE channel = ?", (name,))
+
+
+@app.get("/channels/{name}/messages")
+def list_channel_messages(name: str, limit: int = Query(default=200, ge=1, le=5000)) -> list[dict]:
+    """The newest messages of a channel, oldest first."""
+    get_channel(name)
+    with db() as conn:
+        return [dict(r) for r in conn.execute(
+            "SELECT * FROM (SELECT * FROM channel_messages WHERE channel = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+            (name, limit))]
+
+
+@app.post("/channels/{name}/messages", status_code=201)
+def post_channel_message(name: str, m: NewChannelMessage) -> dict:
+    get_channel(name)
+    with db() as conn:
+        cur = conn.execute("INSERT INTO channel_messages (channel, body, created_at) VALUES (?, ?, ?)",
+                           (name, m.body, time.time()))
+        row = dict(conn.execute("SELECT * FROM channel_messages WHERE seq = ?", (cur.lastrowid,)).fetchone())
+    wake("#inbox")
+    return row
+
+
+def subscribe(r: Inbox) -> None:
+    """Adds the channels to the agent's channels. A new follower starts at the newest message, without the backlog."""
+    now = time.time()
+    with db() as conn:
+        if r.channels:
+            known = {row[0] for row in conn.execute(
+                f"SELECT name FROM channels WHERE name IN ({','.join('?' * len(r.channels))})", r.channels)}
+            if missing := [c for c in r.channels if c not in known]:
+                raise HTTPException(404, f"no channel named {', '.join(missing)}. "
+                                         "The user creates channels in the app.")
+            conn.executemany(
+                "INSERT OR IGNORE INTO channel_readers (reader, channel, name, cursor, last_seen) VALUES "
+                "(?, ?, ?, (SELECT COALESCE(MAX(seq), 0) FROM channel_messages WHERE channel = ?), ?)",
+                [(r.reader, c, r.name, c, now) for c in r.channels])
+        if r.keep_name:
+            conn.execute("UPDATE channel_readers SET last_seen = ? WHERE reader = ?", (now, r.reader))
+        else:
+            conn.execute("UPDATE channel_readers SET name = ?, last_seen = ? WHERE reader = ?",
+                         (r.name, now, r.reader))
+
+
+def unread(reader: str) -> list[dict]:
+    with db() as conn:
+        return [dict(m) for m in conn.execute(
+            "SELECT m.* FROM channel_messages m JOIN channel_readers r ON r.channel = m.channel AND r.reader = ? "
+            "WHERE m.seq > r.cursor ORDER BY m.seq LIMIT 100", (reader,))]
+
+
+@app.post("/inbox")
+async def inbox(r: Inbox) -> list[dict]:
+    """Follows the channels, and returns the agent's unread messages from all the channels it follows, oldest
+    first. With wait, it waits that many seconds for a message. The messages stay unread until /inbox/ack,
+    so a lost response does not lose them."""
+    subscribe(r)
+    end = time.time() + r.wait
+    watching[r.reader] = watching.get(r.reader, 0) + 1
+    try:
+        while True:
+            msgs, now = unread(r.reader), time.time()
+            if msgs or now >= end:
+                return msgs
+            ev = waiters.setdefault("#inbox", asyncio.Event())  # no await since the check, as in get_question
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=end - now)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        watching[r.reader] -= 1
+        if not watching[r.reader]:
+            del watching[r.reader]
+        with db() as conn:
+            conn.execute("UPDATE channel_readers SET last_seen = ? WHERE reader = ?", (time.time(), r.reader))
+
+
+@app.post("/inbox/ack", status_code=204)
+def inbox_ack(a: InboxAck) -> None:
+    with db() as conn:
+        conn.executemany("UPDATE channel_readers SET cursor = MAX(cursor, ?) WHERE reader = ? AND channel = ?",
+                         [(seq, a.reader, ch) for ch, seq in a.cursors.items()])
 
 
 if __name__ == "__main__":

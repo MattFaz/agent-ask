@@ -2,7 +2,8 @@
 """ask: send one question to the agent-ask queue and wait for the human's answer.
 
 ask --update: post a status update to the timeline. It never waits.
-ask --inbox: print the messages that the user sent to this agent.
+ask --watch CHANNEL: wait until the user posts in a channel, and print the message.
+ask --inbox: print the unread messages from the channels that this agent follows. It never waits.
 ask --hook EVENT: run as a Claude Code hook (permission, notification, inbox).
 ask --mcp: run as an MCP server on stdin and stdout.
 
@@ -41,7 +42,7 @@ def setting(env: str, file: str, default: str = "") -> str:
 
 BASE = setting("AGENT_ASK_URL", "url", f"http://127.0.0.1:{os.environ.get('AGENT_ASK_PORT', '7317')}").rstrip("/")
 TOKEN = setting("AGENT_ASK_TOKEN", "token")
-SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID") or None  # lets the inbox hook find this session's messages
+SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID") or None  # the same id that the inbox hook gets
 POLL = 50  # seconds per long-poll request, kept under any 60 s HTTP timeout
 MAX_ATTACHMENT = 10 * 1024 * 1024
 
@@ -136,7 +137,7 @@ def post_question(source: str, title: str, body: str = "", choices: list[str] = 
     q = call("POST", "/questions", {
         "id": secrets.token_hex(4), "source": source, "title": title, "body": body, "choices": choices,
         "re": re_id, "recommended": recommend, "urgent": urgent, "link": link or os.environ.get("AGENT_ASK_LINK"),
-        "default_answer": default, "deadline_in": deadline_in, "session": SESSION,
+        "default_answer": default, "deadline_in": deadline_in,
         "attachments": [attachment(a) for a in attach]}, timeout=60 if attach else 10, retry_for=retry_for)
     return q, note
 
@@ -144,8 +145,8 @@ def post_question(source: str, title: str, body: str = "", choices: list[str] = 
 def post_update(source: str, title: str, body: str = "", notify: bool = False, link: str | None = None,
                 retry_for: float = 30) -> dict:
     return call("POST", "/updates", {"id": secrets.token_hex(4), "source": source, "title": title, "body": body,
-                                     "notify": notify, "link": link or os.environ.get("AGENT_ASK_LINK"),
-                                     "session": SESSION}, retry_for=retry_for)
+                                     "notify": notify, "link": link or os.environ.get("AGENT_ASK_LINK")},
+                    retry_for=retry_for)
 
 
 def wait_answer(qid: str, timeout: float | None) -> dict:
@@ -159,29 +160,48 @@ def wait_answer(qid: str, timeout: float | None) -> dict:
             return q
 
 
-def take_messages(source: str | None = None, session: str | None = None, timeout: float = 10,
-                  retry_for: float = 15) -> list[dict]:
-    """The unread messages from the user to this agent, oldest first. They count as read after this call."""
-    if not (source or session):
-        return []
-    query = urllib.parse.urlencode({"source": source or "", "session": session or "", "unread": "true"})
-    msgs = call("GET", f"/messages?{query}", timeout=timeout, retry_for=retry_for)
+def channel_names(names: list[str] = ()) -> list[str]:
+    """The channels named on the command line, and the channels in $AGENT_ASK_CHANNELS (comma-separated)."""
+    env = os.environ.get("AGENT_ASK_CHANNELS", "").replace(",", " ").split()
+    return list(dict.fromkeys(n.strip().lstrip("#").lower() for n in [*names, *env] if n.strip().lstrip("#")))
+
+
+def take_messages(name: str, channels: list[str] = (), wait: int = 0, reader: str | None = None,
+                  timeout: float = 10, retry_for: float | None = 15, keep_name: bool = False) -> list[dict]:
+    """Follows the channels, and returns the unread messages from every channel this agent follows, oldest first.
+    The agent is its Claude Code session, else its name."""
+    reader = reader or SESSION or f"agent:{name}"
+    msgs = call("POST", "/inbox", {"reader": reader, "name": name, "channels": list(channels), "wait": wait,
+                                   "keep_name": keep_name}, timeout=wait + timeout, retry_for=retry_for)
     if msgs:  # a separate call, so a lost response leaves the messages unread instead of losing them
-        call("POST", "/messages/read", {"ids": [m["id"] for m in msgs]}, timeout=timeout, retry_for=retry_for)
-    return sorted(msgs, key=lambda m: m["created_at"])
+        cursors = {}
+        for m in msgs:
+            cursors[m["channel"]] = max(cursors.get(m["channel"], 0), m["seq"])
+        call("POST", "/inbox/ack", {"reader": reader, "cursors": cursors}, timeout=timeout, retry_for=retry_for)
+    return msgs
 
 
 def format_messages(msgs: list[dict]) -> str:
-    return "\n".join(f"Message from the user ({datetime.fromtimestamp(m['created_at']):%H:%M}): {m['body']}"
-                     for m in msgs)
+    return "\n".join(f"Message from the user in #{m['channel']} ({datetime.fromtimestamp(m['created_at']):%H:%M}): "
+                     f"{m['body']}" for m in msgs)
 
 
 def messages_or_empty(source: str) -> str:
     """Messages are extra, so a failure to fetch them leaves them unread and does not fail the command."""
     try:
-        return format_messages(take_messages(source))
+        return format_messages(take_messages(source, channel_names()))
     except AskError:
         return ""
+
+
+def watch(source: str, channels: list[str], timeout: float | None) -> list[dict]:
+    """Waits until a channel has a message for this agent, through server outages, or until the timeout ends."""
+    end = time.time() + timeout if timeout else None
+    while True:
+        wait = POLL if end is None else max(0, min(POLL, int(end - time.time())))
+        msgs = take_messages(source, channels, wait, retry_for=None if end is None else max(15.0, end - time.time()))
+        if msgs or (end is not None and time.time() >= end):
+            return msgs
 
 
 def finish(q: dict) -> None:
@@ -254,12 +274,13 @@ def permission_hook(data: dict, source: str, timeout: float) -> dict | None:
     return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
 
 
-def inbox_hook(data: dict) -> dict | None:
+def inbox_hook(data: dict, source: str) -> dict | None:
     # It runs after every tool call, so it must be fast and must never wait for a server that is down.
-    msgs = take_messages(session=data.get("session_id"), timeout=3, retry_for=0)
+    msgs = take_messages(source, channel_names(), reader=data.get("session_id"), timeout=3, retry_for=0,
+                         keep_name=not os.environ.get("AGENT_ASK_FROM"))
     if not msgs:
         return None
-    text = "The user sent you these messages through agent-ask. Read them before you continue:\n"
+    text = "The user posted these messages in agent-ask channels that you follow. Read them before you continue:\n"
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                    "additionalContext": (text + format_messages(msgs))[:9000]}}
 
@@ -278,7 +299,7 @@ def hook(event: str, timeout: float | None) -> None:
                         retry_for=5)
             out = None
         else:
-            out = inbox_hook(data)
+            out = inbox_hook(data, source)
     except AskError as e:
         print(f"ask: {e}", file=sys.stderr)
         return
@@ -329,8 +350,15 @@ MCP_TOOLS = [
      "description": "Withdraw a question that no longer needs an answer.",
      "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": S}}},
     {"name": "check_messages",
-     "description": "Get the messages that the user sent to you. Check before you start a large step.",
-     "inputSchema": {"type": "object", "properties": {"from": {**S, "description": "Your name."}}}},
+     "description": "Get the unread messages that the user posted in the channels you follow. The user creates "
+                    "channels and tells you their names. Check before you start a large step.",
+     "inputSchema": {"type": "object", "properties": {
+         "channels": {"type": "array", "items": S, "description": "Channels to follow from now on, for example "
+                                                                 "['gtm']. You keep the channels you followed "
+                                                                 "before."},
+         "wait": {"type": "number", "description": "Seconds to wait for a message if there is none, at most 50. "
+                                                   "Leave it out to return at once."},
+         "from": {**S, "description": "Your name."}}}},
 ]
 
 
@@ -370,7 +398,9 @@ def mcp_call(name: str, args: dict, client: str) -> str:
         call("POST", f"/questions/{args['id']}/cancel")
         return f"Withdrew question {args['id']}."
     if name == "check_messages":
-        return format_messages(take_messages(source)) or "No messages."
+        chans = channel_names(args.get("channels") or [])
+        msgs = take_messages(source, chans, int(min(float(args.get("wait") or 0), wait)))
+        return format_messages(msgs) or "No messages."
     raise AskError(f"unknown tool {name}")
 
 
@@ -439,7 +469,10 @@ def main() -> None:
     p.add_argument("-u", "--update", metavar="TITLE", help="post a one-line status update (BODY optional) and exit")
     p.add_argument("--notify", action="store_true", help="with --update: alert the user")
     p.add_argument("--cancel", metavar="ID", help="withdraw a question you no longer need answered")
-    p.add_argument("--inbox", action="store_true", help="print the messages the user sent to you")
+    p.add_argument("--watch", metavar="CHANNEL", nargs="*",
+                   help="wait until the user posts in one of these channels (default $AGENT_ASK_CHANNELS)")
+    p.add_argument("--inbox", metavar="CHANNEL", nargs="*",
+                   help="print the unread messages from the channels you follow, and follow these too")
     p.add_argument("--hook", choices=["permission", "notification", "inbox"], help="run as a Claude Code hook")
     p.add_argument("--mcp", action="store_true", help="run as an MCP server on stdin and stdout")
     a = p.parse_args()
@@ -464,8 +497,17 @@ def run(p: argparse.ArgumentParser, a: argparse.Namespace) -> None:
         finish(wait_answer(a.wait, a.timeout))
 
     source = a.source or default_source()
-    if a.inbox:
-        if msgs := take_messages(source):
+    if a.watch is not None:
+        if not (chans := channel_names(a.watch)):
+            raise UsageError("name a channel, for example `ask --watch gtm`, or set AGENT_ASK_CHANNELS")
+        print(f"ask: watching #{', #'.join(chans)}", file=sys.stderr)
+        if not (msgs := watch(source, chans, a.timeout)):
+            print("ask: no message before the timeout", file=sys.stderr)
+            sys.exit(3)
+        print(format_messages(msgs))
+        return
+    if a.inbox is not None:
+        if msgs := take_messages(source, channel_names(a.inbox)):
             print(format_messages(msgs))
         else:
             print("ask: no messages", file=sys.stderr)

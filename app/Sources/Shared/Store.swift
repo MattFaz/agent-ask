@@ -74,25 +74,45 @@ struct Update: Codable, Identifiable, Equatable {
     }
 }
 
-/// A message from the user to an agent. The agent gets it the next time it runs `ask`.
-struct Message: Codable, Identifiable, Equatable {
-    let id: String
-    let source: String
+/// A channel that you post to. Every agent that follows it gets each message.
+struct Channel: Codable, Identifiable, Equatable {
+    let name: String
+    let description: String
+    let createdAt: Double
+    let lastMessageAt: Double?
+    let readers: [ChannelReader]
+
+    var id: String { name }
+    var created: Date { Date(timeIntervalSince1970: createdAt) }
+}
+
+/// An agent that follows a channel.
+struct ChannelReader: Codable, Identifiable, Equatable {
+    let reader: String
+    let name: String
+    let lastSeen: Double
+    let unread: Int
+    let watching: Bool
+
+    var id: String { reader }
+    var seen: Date { Date(timeIntervalSince1970: lastSeen) }
+}
+
+struct ChannelMessage: Codable, Identifiable, Equatable {
+    let seq: Int
+    let channel: String
     let body: String
     let createdAt: Double
-    let readAt: Double?
 
+    var id: Int { seq }
     var created: Date { Date(timeIntervalSince1970: createdAt) }
-
-    func matches(_ search: String) -> Bool {
-        search.isEmpty || [body, source].contains { $0.localizedCaseInsensitiveContains(search) }
-    }
 }
 
 enum Tab: String, CaseIterable {
     case pending = "Pending"
     case history = "History"
     case updates = "Updates"
+    case channels = "Channels"
 }
 
 /// The addresses the server reports for connecting a phone.
@@ -165,7 +185,9 @@ final class Store {
     var search = ""
     var updates: [Update] = []
     var allQuestions: [Question] = []  // for the timeline
-    var messages: [Message] = []  // for the timeline
+    var channels: [Channel] = []
+    var channelSelection: String?
+    var channelMessages: [ChannelMessage] = []  // of the selected channel
     var lastClosed: Question?  // the question you just answered or dismissed, for the Undo bar
     #if os(iOS)
     var pushToken: String?
@@ -262,14 +284,26 @@ final class Store {
                     URLQueryItem(name: "status", value: "closed"), URLQueryItem(name: "limit", value: "500")])
                 if h != history { history = h }
             }
-            if tab == .updates {
+            if tab == .updates || tab == .channels {  // a channel shows the updates of its agents
                 let u: [Update] = try await fetch("updates", [URLQueryItem(name: "limit", value: "1000")])
                 if u != updates { updates = u }
+            }
+            if tab == .updates {
                 let q: [Question] = try await fetch("questions", [
                     URLQueryItem(name: "status", value: "all"), URLQueryItem(name: "limit", value: "1000")])
                 if q != allQuestions { allQuestions = q }
-                let m: [Message] = (try? await fetch("messages", [URLQueryItem(name: "limit", value: "1000")])) ?? []
-                if m != messages { messages = m }
+            }
+            if tab == .channels {
+                let c: [Channel] = try await fetch("channels")
+                if c != channels { channels = c }
+                if let sel = channelSelection, !c.contains(where: { $0.name == sel }) { channelSelection = nil }
+                #if os(macOS)
+                if channelSelection == nil { channelSelection = c.first?.name }  // on iPhone this would push it
+                #endif
+                let m: [ChannelMessage] = if let name = channelSelection {
+                    try await fetch("channels/\(name)/messages", [URLQueryItem(name: "limit", value: "500")])
+                } else { [] }
+                if m != channelMessages { channelMessages = m }
             }
             #if os(iOS)
             await registerPushIfNeeded()
@@ -315,15 +349,26 @@ final class Store {
         await post("questions/\(id)/clear-deadline")
     }
 
-    func sendMessage(to source: String, _ text: String) async -> Bool {
-        await post("messages", body: ["source": source, "body": text])
+    func createChannel(_ name: String, description: String) async -> Bool {
+        guard await post("channels", body: ["name": name, "description": description]) else { return false }
+        channelSelection = name
+        return true
+    }
+
+    func deleteChannel(_ name: String) async {
+        await post("channels/\(name)", method: "DELETE")
+        if channelSelection == name { channelSelection = nil }
+    }
+
+    func postToChannel(_ name: String, _ text: String) async -> Bool {
+        await post("channels/\(name)/messages", body: ["body": text])
     }
 
     @discardableResult
-    private func post(_ path: String, body: [String: String]? = nil) async -> Bool {
+    private func post(_ path: String, method: String = "POST", body: [String: String]? = nil) async -> Bool {
         defer { Task { await refresh() } }
         do {
-            _ = try await send(try request(path, method: "POST", body: body))
+            _ = try await send(try request(path, method: method, body: body))
             lastError = nil
             return true
         } catch {

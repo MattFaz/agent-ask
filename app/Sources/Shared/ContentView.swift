@@ -18,6 +18,7 @@ struct ContentView: View {
                     Text("Pending (\(store.pending.count))").tag(Tab.pending)
                     Text("History").tag(Tab.history)
                     Text("Timeline").tag(Tab.updates)
+                    Text("Channels").tag(Tab.channels)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -43,6 +44,8 @@ struct ContentView: View {
                     }
                 } else if store.tab == .updates {
                     SourceList(entries: timeline, selection: $store.updateSource)
+                } else if store.tab == .channels {
+                    ChannelList()
                 } else {
                     QuestionList(questions: store.history.filter { $0.matches(store.search) },
                                  selection: $store.historySelection, grouped: false, empty: "No history",
@@ -63,14 +66,14 @@ struct ContentView: View {
             } else if store.tab == .history, let q = store.selectedHistory {
                 HistoryView(q: q).id(q.id)
             } else if store.tab == .updates {
-                VStack(spacing: 0) {
-                    UpdatesFeed(entries: timeline.filter {
-                        (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
-                    }, showSource: store.updateSource.isEmpty)
-                    if !store.updateSource.isEmpty {
-                        Divider()
-                        MessageComposer(source: store.updateSource).id(store.updateSource)
-                    }
+                UpdatesFeed(entries: timeline.filter {
+                    (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
+                }, showSource: store.updateSource.isEmpty)
+            } else if store.tab == .channels {
+                if let c = store.channels.first(where: { $0.name == store.channelSelection }) {
+                    ChannelView(channel: c).id(c.name)
+                } else {
+                    ContentUnavailableView("Select a channel", systemImage: "number")
                 }
             } else {
                 ContentUnavailableView("Select a question", systemImage: "questionmark.bubble")
@@ -81,6 +84,7 @@ struct ContentView: View {
         }
         .searchable(text: $store.search, placement: .sidebar, prompt: "Search")
         .onChange(of: store.tab) { Task { await store.refresh() } }
+        .onChange(of: store.channelSelection) { Task { await store.refresh() } }
         #if os(macOS)
         .safeAreaInset(edge: .top, spacing: 0) { banner }
         .onAppear { store.openMain = { openWindow(id: "main") } }
@@ -93,7 +97,7 @@ struct ContentView: View {
 
 extension ContentView {
     var timeline: [TimelineEntry] {
-        TimelineEntry.build(updates: store.updates, questions: store.allQuestions, messages: store.messages)
+        TimelineEntry.build(updates: store.updates, questions: store.allQuestions)
     }
 
     @ViewBuilder var banner: some View {
@@ -179,12 +183,10 @@ enum TimelineEntry: Identifiable {
     case update(Update)
     case asked(Question)
     case closed(Question)
-    case message(Message)
 
     var id: String {
         switch self {
         case .update(let u): return "u-\(u.id)"
-        case .message(let m): return "m-\(m.id)"
         case .asked(let q): return "a-\(q.id)"
         case .closed(let q): return "c-\(q.id)"
         }
@@ -193,7 +195,6 @@ enum TimelineEntry: Identifiable {
     var source: String {
         switch self {
         case .update(let u): return u.source
-        case .message(let m): return m.source
         case .asked(let q), .closed(let q): return q.source
         }
     }
@@ -201,7 +202,6 @@ enum TimelineEntry: Identifiable {
     var date: Date {
         switch self {
         case .update(let u): return u.created
-        case .message(let m): return m.created
         case .asked(let q): return q.created
         case .closed(let q): return q.closed ?? q.created
         }
@@ -210,15 +210,14 @@ enum TimelineEntry: Identifiable {
     func matches(_ search: String) -> Bool {
         switch self {
         case .update(let u): return u.matches(search)
-        case .message(let m): return m.matches(search)
         case .asked(let q), .closed(let q): return q.matches(search)
         }
     }
 
-    static func build(updates: [Update], questions: [Question], messages: [Message]) -> [TimelineEntry] {
+    static func build(updates: [Update], questions: [Question]) -> [TimelineEntry] {
         let asked = questions.map(TimelineEntry.asked)
         let closed = questions.filter { $0.closedAt != nil }.map(TimelineEntry.closed)
-        return (updates.map(TimelineEntry.update) + asked + closed + messages.map(TimelineEntry.message))
+        return (updates.map(TimelineEntry.update) + asked + closed)
             .sorted { $0.date > $1.date }
     }
 }
@@ -323,11 +322,6 @@ struct TimelineRow: View {
                 }
                 if !detail.isEmpty { Markdown(text: detail) }
                 if case .update(let u) = entry, let url = u.linkURL { LinkButton(url: url) }
-                if case .message(let m) = entry {
-                    Label(m.readAt == nil ? "The agent has not read it yet." : "The agent read it.",
-                          systemImage: m.readAt == nil ? "tray" : "checkmark.message")
-                        .font(.caption).foregroundStyle(m.readAt == nil ? .orange : .green)
-                }
             }
         }
         .padding(.horizontal, 20)
@@ -337,7 +331,6 @@ struct TimelineRow: View {
     private var title: String {
         switch entry {
         case .update(let u): return u.title
-        case .message: return "You sent a message"
         case .asked(let q): return "Asked: \(q.title)"
         case .closed(let q): return "\(StatusBadge.name(q)): \(q.title)"
         }
@@ -346,7 +339,6 @@ struct TimelineRow: View {
     private var detail: String {
         switch entry {
         case .update(let u): return u.body
-        case .message(let m): return m.body
         case .asked: return ""  // the full question is in Pending or History
         case .closed(let q): return q.answer ?? ""
         }
@@ -360,8 +352,6 @@ struct TimelineRow: View {
             } else {
                 Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 4)
             }
-        case .message:
-            Image(systemName: "arrowshape.turn.up.right.fill").foregroundStyle(.blue).accessibilityLabel("Your message")
         case .asked(let q):
             Image(systemName: "questionmark.bubble.fill").foregroundStyle(q.urgent ? .red : .orange)
         case .closed(let q):
@@ -635,28 +625,240 @@ struct UndoBar: View {
     }
 }
 
-/// Write a message to an agent. The agent gets it the next time it runs `ask`, or after its next tool call
-/// if the inbox hook is set up.
-struct MessageComposer: View {
-    let source: String
+/// Sidebar for the Channels tab.
+struct ChannelList: View {
+    @Environment(Store.self) private var store
+    @State private var showNew = false
+
+    var body: some View {
+        @Bindable var store = store
+        VStack(spacing: 0) {
+            if store.channels.isEmpty {
+                ContentUnavailableView("No channels", systemImage: "number",
+                                       description: Text("Create a channel, then tell your agents to follow it."))
+            } else {
+                List(selection: $store.channelSelection) {
+                    ForEach(store.channels) { c in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("#\(c.name)").lineLimit(1)
+                            Text(summary(c)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .padding(.vertical, 2)
+                        .tag(c.name)
+                    }
+                }
+            }
+            Button("New Channel", systemImage: "plus") { showNew = true }
+                .padding(8)
+                .accessibilityIdentifier("channel.new")
+        }
+        .sheet(isPresented: $showNew) { NewChannelSheet() }
+    }
+
+    private func summary(_ c: Channel) -> String {
+        let n = c.readers.count, watching = c.readers.filter(\.watching).count
+        if n == 0 { return c.description.isEmpty ? "No agents yet" : c.description }
+        return "\(n) agent\(n == 1 ? "" : "s")" + (watching > 0 ? ", \(watching) watching" : "")
+    }
+}
+
+struct NewChannelSheet: View {
+    @Environment(Store.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var description = ""
+    @State private var saving = false
+    @State private var error: String?
+
+    /// The name as the server accepts it: lowercase letters, digits, - and _.
+    private var slug: String {
+        let allowed = name.lowercased().replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }
+        return String(allowed.drop { $0 == "-" || $0 == "_" }.prefix(40))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Name", text: $name, prompt: Text("gtm"))
+                    .accessibilityIdentifier("channel.name")
+                TextField("Description", text: $description, prompt: Text("What the agents in this channel do"),
+                          axis: .vertical)
+                if !slug.isEmpty {
+                    Text(LocalizedStringKey("Agents follow it with `ask --watch \(slug)`."))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if let error { Text(error).font(.caption).foregroundStyle(.red) }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("New Channel")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Create") { create() }.disabled(slug.isEmpty || saving)
+                }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 380, minHeight: 240)
+        #endif
+    }
+
+    private func create() {
+        saving = true
+        Task {
+            if await store.createChannel(slug, description: description.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                dismiss()
+            } else {
+                error = store.lastError
+            }
+            saving = false
+        }
+    }
+}
+
+/// One channel: who follows it, your messages, and the updates of its agents, oldest first.
+struct ChannelView: View {
+    let channel: Channel
+    @Environment(Store.self) private var store
+    @State private var confirmDelete = false
+
+    private enum Item: Identifiable {
+        case message(ChannelMessage)
+        case update(Update)
+
+        var id: String {
+            switch self {
+            case .message(let m): return "m-\(m.seq)"
+            case .update(let u): return "u-\(u.id)"
+            }
+        }
+
+        var date: Date {
+            switch self {
+            case .message(let m): return m.created
+            case .update(let u): return u.created
+            }
+        }
+    }
+
+    private var items: [Item] {
+        let agents = Set(channel.readers.map(\.name))
+        let msgs = store.channelMessages.filter { $0.channel == channel.name }.map(Item.message)
+        let updates = store.updates.filter { agents.contains($0.source) && $0.createdAt >= channel.createdAt }
+        return (msgs + updates.map(Item.update)).sorted { $0.date < $1.date }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if items.isEmpty {
+                ContentUnavailableView("No messages yet", systemImage: "bubble.left.and.bubble.right",
+                                       description: Text("Every agent that follows #\(channel.name) gets what you write."))
+                    .frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(items) { row($0) }
+                    }
+                    .padding(16)
+                }
+                .defaultScrollAnchor(.bottom)
+            }
+            Divider()
+            ChannelComposer(channel: channel.name)
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("#\(channel.name)").font(.title2.bold()).textSelection(.enabled)
+                Spacer()
+                Button("Delete Channel", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                    .labelStyle(.iconOnly)
+                    .help("Delete this channel and its messages")
+                    .accessibilityIdentifier("channel.delete")
+                    .confirmationDialog("Delete #\(channel.name)?", isPresented: $confirmDelete) {
+                        Button("Delete", role: .destructive) { Task { await store.deleteChannel(channel.name) } }
+                    } message: {
+                        Text("Its messages are deleted. Agents that watch it get an error the next time they check.")
+                    }
+            }
+            if !channel.description.isEmpty {
+                Text(channel.description).foregroundStyle(.secondary)
+            }
+            ForEach(channel.readers) { r in
+                HStack(spacing: 6) {
+                    Circle().fill(r.watching ? Color.green : Color.secondary.opacity(0.5)).frame(width: 8, height: 8)
+                    Text(r.name).lineLimit(1)
+                    Group {
+                        if r.watching {
+                            Text("watching")
+                        } else {
+                            Text("checked \(r.seen, style: .relative) ago")
+                        }
+                        if r.unread > 0 { Text("· \(r.unread) unread") }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            Text(LocalizedStringKey(channel.readers.isEmpty
+                ? "No agent follows this channel yet. Tell an agent to run `ask --watch \(channel.name)`, or set `AGENT_ASK_CHANNELS=\(channel.name)` in its project."
+                : "Agents follow with `ask --watch \(channel.name)` or `AGENT_ASK_CHANNELS=\(channel.name)`."))
+                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func row(_ item: Item) -> some View {
+        switch item {
+        case .message(let m):
+            HStack {
+                Spacer(minLength: 40)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(m.body)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .background(.tint.opacity(0.15), in: RoundedRectangle(cornerRadius: 12))
+                    Text(m.created, format: .dateTime.hour().minute()).font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+        case .update(let u):
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(u.source).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    Text(u.created, format: .dateTime.hour().minute()).font(.caption2).foregroundStyle(.secondary)
+                }
+                Text(u.title).font(.body.weight(.semibold)).textSelection(.enabled)
+                if !u.body.isEmpty { Markdown(text: u.body) }
+                if let url = u.linkURL { LinkButton(url: url) }
+            }
+            .padding(.trailing, 40)
+        }
+    }
+}
+
+struct ChannelComposer: View {
+    let channel: String
     @Environment(Store.self) private var store
     @State private var text = ""
     @State private var sending = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .bottom) {
-                TextField("Message to \(source)", text: $text, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityIdentifier("message.text")
-                Button("Send") { send() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            Text("The agent gets your message the next time it runs ask.")
-                .font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .bottom) {
+            TextField("Message #\(channel)", text: $text, axis: .vertical)
+                .lineLimit(1...6)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityIdentifier("channel.text")
+            Button("Send") { send() }
+                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+                .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("channel.send")
         }
         .padding(12)
     }
@@ -664,7 +866,7 @@ struct MessageComposer: View {
     private func send() {
         sending = true
         Task {
-            if await store.sendMessage(to: source, text) { text = "" }
+            if await store.postToChannel(channel, text.trimmingCharacters(in: .whitespacesAndNewlines)) { text = "" }
             sending = false
         }
     }

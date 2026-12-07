@@ -1,6 +1,6 @@
 ---
 name: agent-ask
-description: Ask the human a question and wait for the answer through the agent-ask queue, or post a status update to the user's timeline. If you need a decision, an approval, or missing information from the user before you can continue, use this skill. It is for agents run by an orchestrator and for subagents that cannot talk to the user directly. Use it instead of a chat message with numbered questions. Also use it to report progress with `ask --update`.
+description: Ask the human a question and wait for the answer through the agent-ask queue, or post a status update to the user's timeline. If you need a decision, an approval, or missing information from the user before you can continue, use this skill. It is for agents run by an orchestrator and for subagents that cannot talk to the user directly. Use it instead of a chat message with numbered questions. Also use it to report progress with `ask --update`, and when the user tells you to watch or follow an agent-ask channel, for example "watch the gtm channel".
 ---
 
 # agent-ask
@@ -62,15 +62,25 @@ Add `--notify` only to the update that finishes the whole task or reports a fail
 
 Never use an update to ask a question. The user does not answer updates. Use `ask` for questions.
 
-## Messages from the user
+## Channels: messages from the user
 
-The user can send you a message from the app, for example "skip the docs" or "stop after the tests". You get the messages as lines that start with `Message from the user`:
+The user posts instructions to channels in the app, for example "skip the docs" or "stop after the tests". A channel has a name, for example `gtm`, and many agents can follow it. The user tells you which channel to follow, or sets `AGENT_ASK_CHANNELS` for the project. You get each message as a line that starts with `Message from the user in #gtm`.
+
+If the user tells you to watch a channel, run this command in the background (with `run_in_background: true` in Claude Code):
+
+```bash
+ask --watch gtm --from "<your name>"
+```
+
+It exits when the user posts, and prints the message. Follow the message as if the user typed it in your chat, then start the same command again in the background to keep watching. Stop watching only when the user tells you to.
+
+You also get the messages of the channels that you follow in these places:
 
 - after the answer to a question, on stderr
 - after `ask --update`, on stdout
-- from `ask --inbox`, on stdout
+- from `ask --inbox`, on stdout. Run it before you start a large step.
 
-Run `ask --inbox --from "<your name>"` before you start a large step. Use the same `--from` value as for your questions. Follow a message as if the user typed it in your chat. If a message changes the plan, post an update that says what you do now.
+Use the same `--from` value as for your questions. After a message, post an update that says what you do now. The user sees your updates in the channel, next to the message. If `ask` says that there is no channel with that name, tell the user: only the user can create a channel in the app.
 
 ## Examples
 

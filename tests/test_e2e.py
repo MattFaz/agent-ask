@@ -45,6 +45,8 @@ class E2E(unittest.TestCase):
         cls.env = {**os.environ, "AGENT_ASK_PORT": PORT, "AGENT_ASK_DB": f"{cls.tmp.name}/t.db",
                    "AGENT_ASK_WAITING_GRACE": "2", "AGENT_ASK_TOKEN": TOKEN, "AGENT_ASK_UNDO_SECONDS": "1",
                    "AGENT_ASK_URL": f"http://127.0.0.1:{PORT}"}  # else the CLI uses ~/.agent-ask/url
+        for key in ("CLAUDE_CODE_SESSION_ID", "AGENT_ASK_CHANNELS", "AGENT_ASK_FROM"):  # set when Claude runs this
+            cls.env.pop(key, None)
         cls.start_server()
 
     @classmethod
@@ -206,28 +208,68 @@ class E2E(unittest.TestCase):
         self.assertEqual((q["re_title"], q["re_answer"]), ("First?", "Yes"))
         self.ask("--cancel", second)
 
-    def test_messages_to_an_agent(self):
-        self.assertEqual(post("/messages", {"source": "bot-m", "body": "Stop after the tests"})[0], 201)
-        r = self.ask("-u", "Tests pass", "-f", "bot-m", "")
-        self.assertIn("Message from the user", r.stdout)
-        self.assertIn("Stop after the tests", r.stdout)
-        r = self.ask("--inbox", "-f", "bot-m")
-        self.assertEqual(r.stdout, "")  # already read
-        post("/messages", {"source": "bot-m", "body": "Second"})
-        self.assertIn("Second", self.ask("--inbox", "-f", "bot-m").stdout)
-        with urllib.request.urlopen(BASE + "/messages?source=bot-m") as resp:
-            self.assertTrue(all(m["read_at"] for m in json.load(resp)))
+    def channel(self, name):
+        with urllib.request.urlopen(BASE + "/channels") as r:
+            return next(c for c in json.load(r) if c["name"] == name)
 
-    def test_inbox_hook_finds_the_session(self):
-        env = {**self.env, "CLAUDE_CODE_SESSION_ID": "sess-1"}
-        self.ask("-u", "Working", "-f", "bot-h", "", env=env)
-        post("/messages", {"source": "bot-h", "body": "Use the staging DB"})
-        r = self.ask("--hook", "inbox", stdin=json.dumps({"session_id": "sess-1", "cwd": "/x"}))
+    def test_channels(self):
+        self.assertEqual(post("/channels", {"name": "gtm", "description": "GTM agents"})[0], 201)
+        self.assertEqual(post("/channels", {"name": "gtm"})[0], 409)
+        self.assertEqual(post("/channels", {"name": "Bad name"})[0], 422)
+        r = self.ask("--watch", "nope", "-f", "gtm-a")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no channel named nope", r.stderr)
+        self.assertEqual(self.ask("--watch", "-f", "gtm-a").returncode, 2)  # no channel named
+        post("/channels/gtm/messages", {"body": "Before anyone follows"})  # a new follower skips the backlog
+
+        watchers = [self.ask_in_thread("--watch", "#GTM", "-f", name) for name in ("gtm-a", "gtm-b")]
+        for _ in range(100):
+            if sum(r["watching"] for r in self.channel("gtm")["readers"]) == 2:
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("the agents are not watching")
+        self.assertEqual(post("/channels/gtm/messages", {"body": "Ship the deck"})[0], 201)
+        for t, out in watchers:  # every follower gets the message
+            t.join(10)
+            self.assertEqual(out["r"].returncode, 0)
+            self.assertRegex(out["r"].stdout, r"^Message from the user in #gtm \(\d\d:\d\d\): Ship the deck\n$")
+
+        self.assertEqual(self.ask("--inbox", "-f", "gtm-a").stdout, "")  # each agent has its own read position
+        post("/channels/gtm/messages", {"body": "Second"})
+        self.assertIn("in #gtm", self.ask("-u", "Deck shipped", "-f", "gtm-a", "").stdout)
+        readers = {r["name"]: r for r in self.channel("gtm")["readers"]}
+        self.assertEqual((readers["gtm-a"]["unread"], readers["gtm-b"]["unread"]), (0, 1))
+        r = self.ask("--watch", "gtm", "-f", "gtm-b", "--timeout", "1")
+        self.assertIn("Second", r.stdout)
+        self.assertEqual(self.ask("--watch", "gtm", "-f", "gtm-b", "--timeout", "1").returncode, 3)
+
+        with urllib.request.urlopen(BASE + "/channels/gtm/messages") as resp:
+            self.assertEqual([m["body"] for m in json.load(resp)], ["Before anyone follows", "Ship the deck", "Second"])
+        req = urllib.request.Request(BASE + "/channels/gtm", method="DELETE")
+        self.assertEqual(urllib.request.urlopen(req).status, 204)
+        self.assertEqual(post("/channels/gtm/messages", {"body": "Gone"})[0], 404)
+
+    def test_inbox_hook_follows_the_project_channels(self):
+        post("/channels", {"name": "actuali"})
+        event = json.dumps({"session_id": "sess-1", "cwd": "/x"})
+        project = {**self.env, "AGENT_ASK_CHANNELS": "actuali"}
+        self.assertEqual(self.ask("--hook", "inbox", stdin=event, env=project).stdout, "")  # follows from now on
+        post("/channels/actuali/messages", {"body": "Use the staging DB"})
+        r = self.ask("--hook", "inbox", stdin=event, env=project)
         ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("in #actuali", ctx)
         self.assertIn("Use the staging DB", ctx)
-        r = self.ask("--hook", "inbox", stdin=json.dumps({"session_id": "sess-1", "cwd": "/x"}))
-        self.assertEqual(r.stdout, "")
-        r = self.ask("--hook", "inbox", stdin="{}", env={**self.env, "AGENT_ASK_URL": "http://127.0.0.1:1"})
+        self.assertEqual(self.ask("--hook", "inbox", stdin=event, env=project).stdout, "")
+        # Without the variable, the hook still gets the channels that this session followed with ask --watch.
+        post("/channels/actuali/messages", {"body": "Also this"})
+        self.assertIn("Also this", self.ask("--hook", "inbox", stdin=event).stdout)
+        self.assertEqual(self.ask("--hook", "inbox", stdin=json.dumps({"session_id": "other"})).stdout, "")
+        env = {**self.env, "CLAUDE_CODE_SESSION_ID": "sess-1"}
+        self.ask("--inbox", "-f", "actuali-agent", env=env)  # an explicit name wins over the folder name
+        self.ask("--hook", "inbox", stdin=event)
+        self.assertEqual([r["name"] for r in self.channel("actuali")["readers"]], ["actuali-agent"])
+        r = self.ask("--hook", "inbox", stdin=event, env={**project, "AGENT_ASK_URL": "http://127.0.0.1:1"})
         self.assertEqual((r.returncode, r.stdout), (0, ""))  # a server that is down never blocks Claude
 
     def test_deadline_applies_the_default_only_when_turned_on(self):
@@ -318,6 +360,12 @@ class E2E(unittest.TestCase):
             res = rpc(5, "tools/call", {"name": "ask_user", "arguments": {}})["result"]
             self.assertTrue(res["isError"])  # title is missing
             self.assertEqual(rpc(6, "nope")["error"]["code"], -32601)
+            post("/channels", {"name": "mcp-chan"})
+            res = rpc(7, "tools/call", {"name": "check_messages", "arguments": {"channels": ["mcp-chan"]}})["result"]
+            self.assertEqual(res["content"][0]["text"], "No messages.")
+            post("/channels/mcp-chan/messages", {"body": "Hi from the phone"})
+            res = rpc(8, "tools/call", {"name": "check_messages", "arguments": {"wait": 1}})["result"]
+            self.assertIn("in #mcp-chan", res["content"][0]["text"])
         finally:
             mcp.kill()
             mcp.wait()

@@ -2,7 +2,9 @@
 
 agent-ask is a question queue between AI agents and you. An agent runs `ask` with one question. The question appears in a macOS menu bar app with markdown formatting. You answer it, and `ask` prints your answer for the agent to use.
 
-Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent. From the timeline, you can send a message to an agent. The agent gets it the next time it runs `ask`.
+Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent.
+
+To give instructions to agents, you create channels, for example `gtm` for one project and `actuali` for another. You post to a channel from the Mac or the iPhone, and every agent that follows the channel gets the message.
 
 An iPhone app shows the same questions and updates. The server can run on your Mac, or in a container on another host, for example a NAS.
 
@@ -163,15 +165,26 @@ ask --update "Published the v2 API docs" --from "my-agent" "Next: I add the migr
 
 The command returns at once and does not wait for an answer. An update does not alert you, unless the agent adds `--notify`, for example when the whole task is finished or has failed. The Mac shows a notification for it, and the iPhone gets a push alert.
 
-## Send a message to an agent
+## Channels
 
-On the Timeline tab, select an agent in the sidebar. Type a message at the bottom and click Send. The agent gets the message the next time it runs `ask`:
+A channel is a named inbox that you post to and that agents follow. One channel can have many agents, for example an orchestrator and its workers. Each agent gets every message once. One agent reading a message does not hide it from the other agents.
 
-- After a question closes, `ask` prints the messages on stderr, after the answer.
-- After an update, `ask --update` prints the messages on stdout.
-- `ask --inbox` prints the messages on stdout. The skill tells agents to run it before a large step.
+To set up a channel, do these steps:
 
-With the inbox hook, a Claude Code agent gets your message after its next tool call. See [Claude Code hooks](#claude-code-hooks). The timeline shows whether the agent read each message.
+1. On the Channels tab, click New Channel. Give the channel a name, for example `gtm`, and an optional description.
+2. Tell the agents to follow it. You can tell an agent in chat, for example "watch the gtm channel in agent-ask", or set `AGENT_ASK_CHANNELS=gtm` in the environment of the project.
+3. Type a message at the bottom of the channel and click Send.
+
+An agent gets your messages in these ways:
+
+- `ask --watch gtm` waits until you post, then prints the message and exits. Claude Code agents run it in the background, so your message wakes the agent even when it is idle. It keeps waiting through server outages.
+- `ask --inbox` prints the unread messages and returns at once.
+- After a question closes, `ask` prints the unread messages on stderr, after the answer. After an update, `ask --update` prints them on stdout.
+- With the inbox hook, a Claude Code agent gets your message after its next tool call. See [Claude Code hooks](#claude-code-hooks).
+
+Each line starts with `Message from the user in #gtm`. An agent follows a channel from its first `--watch`, `--inbox`, or hook call with that channel, and gets only the messages posted after that. A Claude Code session is one agent, so its watch, its hook, and its `ask` calls share one read position. Other agents are identified by `--from`.
+
+The channel shows the agents that follow it. A green dot means that the agent waits in `ask --watch` now. Otherwise the channel shows when the agent last checked and how many messages it has not read. The updates of these agents show between your messages, so you can see their replies.
 
 ## Deadlines
 
@@ -193,11 +206,12 @@ If deadlines are off, `ask` ignores `--deadline`, tells the agent on stderr, and
 
 ## Answer questions
 
-Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has three tabs:
+Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has four tabs:
 
 - Pending lists open questions, grouped by agent. Urgent questions come first and have a red mark. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
 - History lists closed questions, newest first, with your answers. Each one shows whether you answered it, you dismissed it, the agent withdrew it, or its default answer applied.
-- Timeline shows the status updates, your messages, and the question events, grouped by day. Select an agent in the sidebar to see only its events and to send it a message.
+- Timeline shows the status updates and the question events, grouped by day. Select an agent in the sidebar to see only its events.
+- Channels lists your channels. See [Channels](#channels).
 
 A follow-up question (`--re`) shows the earlier question and your answer to it above its body.
 
@@ -265,7 +279,8 @@ ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--urgen
 ask --wait ID [--timeout SECONDS]
 ask --cancel ID
 ask --update TITLE [--from NAME] [--notify] [--link URL] [BODY]
-ask --inbox [--from NAME]
+ask --watch CHANNEL... [--from NAME] [--timeout SECONDS]
+ask --inbox [CHANNEL]... [--from NAME]
 ask --hook permission|notification|inbox [--timeout SECONDS]
 ask --mcp
 ```
@@ -289,7 +304,8 @@ ask --mcp
 | `--cancel` | Withdraw a question that no longer needs an answer. |
 | `-u`, `--update` | Post a status update with this title, then exit. `BODY` is optional. |
 | `--notify` | With `--update`: alert the user on the Mac and the iPhone. |
-| `--inbox` | Print the messages that the user sent to this agent, then exit. |
+| `--watch` | Wait until the user posts in one of these channels, print the messages, then exit. The channels are added to `$AGENT_ASK_CHANNELS`. |
+| `--inbox` | Print the unread messages from the channels that this agent follows, then exit. Named channels are followed from now on. |
 | `--hook` | Run as a Claude Code hook. See [Claude Code hooks](#claude-code-hooks). |
 | `--mcp` | Run as an MCP server on stdin and stdout. See [MCP clients](#mcp-clients). |
 
@@ -298,7 +314,7 @@ ask --mcp
 | 0 | You answered. The answer is on stdout. |
 | 1 | Error, for example the server is not running. The message is on stderr. |
 | 2 | You dismissed the question, or the agent withdrew it with `--cancel`. The message on stderr says which. |
-| 3 | The timeout ran out. The id is on stdout. Run `ask --wait ID` to keep waiting. |
+| 3 | The timeout ran out. The id is on stdout. Run `ask --wait ID` to keep waiting. For `--watch`, no message arrived. |
 
 ## Use it with AI agents
 
@@ -316,7 +332,7 @@ Three hooks connect Claude Code itself to the queue:
 
 - `ask --hook permission` sends each permission prompt to the app as an urgent question with Allow and Deny. A free-text answer denies the tool call and gives your text to Claude, for example "no, run the tests first". If nobody answers in 540 seconds, the hook withdraws the question, and Claude Code shows its normal prompt. Dismiss also returns the decision to Claude Code.
 - `ask --hook notification` posts an alerting update when Claude Code waits for your input.
-- `ask --hook inbox` gives your messages to the agent after each tool call. It finds the messages to every agent name that the session used. Each of its requests waits at most 3 seconds, and it never fails the tool call.
+- `ask --hook inbox` gives your channel messages to the agent after each tool call. It gets the channels in `$AGENT_ASK_CHANNELS`, and the channels that the session followed with `ask --watch`. Each of its requests waits at most 3 seconds, and it never fails the tool call.
 
 To turn them on, add them to `~/.claude/settings.json`. Leave out the hooks that you do not want:
 
@@ -366,7 +382,7 @@ The CLI and the app use this API. You can call it directly from any language. Ev
 
 | Method and path | Purpose |
 |-|-|
-| `POST /questions` | Create a question. Body: `{"id", "source", "title", "body", "choices", "recommended", "urgent", "re", "link", "default_answer", "deadline_in", "session", "attachments"}`. Only `source` and `title` are required. Returns the question with its `id`. |
+| `POST /questions` | Create a question. Body: `{"id", "source", "title", "body", "choices", "recommended", "urgent", "re", "link", "default_answer", "deadline_in", "attachments"}`. Only `source` and `title` are required. Returns the question with its `id`. |
 | `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `dismissed`, `cancelled`, `closed` (not pending), or `all`. Pending lists urgent questions first. |
 | `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. Only the asking agent calls this, so each call updates `last_seen`, and the first call after the answer sets `delivered_at`. |
 | `POST /questions/{id}/answer` | Answer a question. Body: `{"answer": "..."}`. If the question is already closed, returns 409. |
@@ -375,11 +391,15 @@ The CLI and the app use this API. You can call it directly from any language. Ev
 | `POST /questions/{id}/undo` | Return an answered or dismissed question to pending. If the agent already has the answer, returns 409. |
 | `POST /questions/{id}/clear-deadline` | Remove the deadline, so the question waits for the user. |
 | `GET /attachments/{id}` | Download an attachment. |
-| `POST /updates` | Post a status update. Body: `{"id", "source", "title", "body", "notify", "link", "session"}`. |
+| `POST /updates` | Post a status update. Body: `{"id", "source", "title", "body", "notify", "link"}`. |
 | `GET /updates?source=NAME&notify=true&limit=500` | List updates, newest first. `source` and `notify` are optional. |
-| `POST /messages` | Send a message to an agent. Body: `{"source", "body"}`. |
-| `GET /messages?source=NAME&unread=true` | List messages, newest first. `session=ID` instead of `source` selects the messages to every name that a Claude Code session used. |
-| `POST /messages/read` | Mark messages as read. Body: `{"ids": [...]}`. |
+| `GET /channels` | List channels, each with its `readers`: the agents that follow it, with `name`, `last_seen`, `unread`, and `watching`. |
+| `POST /channels` | Create a channel. Body: `{"name", "description"}`. A name has lowercase letters, digits, `-`, and `_`, up to 40 characters. |
+| `DELETE /channels/{name}` | Delete a channel and its messages. |
+| `GET /channels/{name}/messages?limit=200` | The newest messages of a channel, oldest first. Each has a `seq` number. |
+| `POST /channels/{name}/messages` | Post to a channel. Body: `{"body"}`. |
+| `POST /inbox` | An agent gets its unread messages, oldest first. Body: `{"reader", "name", "channels", "wait"}`. `reader` identifies the agent, and `channels` are followed from now on. With `wait`, the server waits up to that many seconds (maximum 120) for a message. An unknown channel returns 404. |
+| `POST /inbox/ack` | The agent received the messages. Body: `{"reader", "cursors": {"gtm": SEQ}}`. Until then, `POST /inbox` returns the same messages, so a lost response does not lose them. |
 | `POST /devices` | Register an iPhone for push. Body: `{"token", "sandbox"}`. The app calls this itself. |
 | `GET /pairing` | The addresses for the iPhone app and whether push is on. |
 
@@ -412,7 +432,8 @@ While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 | `AGENT_ASK_DEADLINES` | CLI | The contents of `~/.agent-ask/deadlines`, or else `off`. Set `on` to let `--deadline` apply default answers. |
 | `AGENT_ASK_LINK` | CLI | None. The default for `--link`, for example a link to the agent's terminal that an orchestrator sets. |
 | `AGENT_ASK_MCP_WAIT` | CLI | `50`. Seconds that the MCP tools wait for an answer before they return the question id. |
-| `CLAUDE_CODE_SESSION_ID` | CLI | Set by Claude Code. The CLI stores it with questions and updates, so the inbox hook can find the messages for the session. |
+| `AGENT_ASK_CHANNELS` | CLI | None. Channels that the agent follows, separated by commas, for example `gtm,ops`. |
+| `CLAUDE_CODE_SESSION_ID` | CLI | Set by Claude Code. The CLI uses it as the agent's identity for channels, so the session's watch, hook, and `ask` calls share one read position. |
 
 To set a server variable, run the installer with it, for example `AGENT_ASK_RETENTION_DAYS=90 ./install.sh`. The installer writes the variable into the launchd plist. Run the installer with the same variables each time, because it writes a new plist.
 
