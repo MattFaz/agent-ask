@@ -1,17 +1,29 @@
 #!/usr/bin/env python3
 """ask: send one question to the agent-ask queue and wait for the human's answer.
-ask --update: post a status update to the timeline. It never waits.
 
-Exit codes: 0 answered (answer on stdout), 1 error, 2 cancelled or dismissed, 3 timed out (id on stdout).
+ask --update: post a status update to the timeline. It never waits.
+ask --inbox: print the messages that the user sent to this agent.
+ask --hook EVENT: run as a Claude Code hook (permission, notification, inbox).
+ask --mcp: run as an MCP server on stdin and stdout.
+
+Exit codes: 0 answered (answer on stdout), 1 error, 2 dismissed or withdrawn, 3 timed out (id on stdout).
 """
 
 import argparse
+import base64
+import http.client
 import json
+import mimetypes
 import os
+import re
+import secrets
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 CONFIG = Path("~/.agent-ask").expanduser()
@@ -29,42 +41,381 @@ def setting(env: str, file: str, default: str = "") -> str:
 
 BASE = setting("AGENT_ASK_URL", "url", f"http://127.0.0.1:{os.environ.get('AGENT_ASK_PORT', '7317')}").rstrip("/")
 TOKEN = setting("AGENT_ASK_TOKEN", "token")
+SESSION = os.environ.get("CLAUDE_CODE_SESSION_ID") or None  # lets the inbox hook find this session's messages
 POLL = 50  # seconds per long-poll request, kept under any 60 s HTTP timeout
+MAX_ATTACHMENT = 10 * 1024 * 1024
 
 
-def call(method: str, path: str, data: dict | None = None, timeout: float = 10) -> dict:
+class AskError(Exception):
+    """A failure to report: the CLI prints it and exits 1, the MCP server returns it as a tool error."""
+
+
+class UsageError(AskError):
+    """Wrong arguments: the CLI exits 2, like argparse."""
+
+
+def call(method: str, path: str, data: dict | None = None, timeout: float = 10, retry_for: float | None = 30):
+    """One API request. Network errors and 5xx responses (a proxy in front of a restarting server) are retried
+    for retry_for seconds, or forever if it is None. Other errors raise AskError at once."""
     body = json.dumps(data).encode() if data is not None else None
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {TOKEN}",
-               "User-Agent": "agent-ask-cli/1"}  # Cloudflare blocks the default Python-urllib agent (error 1010)
+               "User-Agent": "agent-ask-cli/2"}  # Cloudflare blocks the default Python-urllib agent (error 1010)
     req = urllib.request.Request(BASE + path, data=body, method=method, headers=headers)
-    deadline = time.time() + 15
+    give_up = None if retry_for is None else time.time() + retry_for
+    told = False
     while True:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.load(r)
+                raw = r.read()
+            return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:
-            sys.exit(f"ask: server said {e.code}: {e.read().decode(errors='replace')}")
-        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-            if time.time() > deadline:
-                sys.exit(f"ask: cannot reach the agent-ask server at {BASE} ({e}). Is it running?")
-            time.sleep(1)
+            detail = e.read().decode(errors="replace")
+            if e.code < 500:
+                raise AskError(f"server said {e.code}: {detail}") from None
+            problem = f"server said {e.code}"
+        except (urllib.error.URLError, http.client.HTTPException, ConnectionError, TimeoutError, ValueError) as e:
+            problem = str(e)  # ValueError: a proxy answered with a page that is not JSON
+        if give_up is not None and time.time() >= give_up:
+            raise AskError(f"cannot reach the agent-ask server at {BASE} ({problem}). Is it running?")
+        if not told and (retry_for is None or retry_for > 15):
+            print(f"ask: cannot reach the server ({problem}). Retrying.", file=sys.stderr)
+            told = True
+        time.sleep(1 if retry_for is not None and retry_for <= 15 else 2)
 
 
-def wait_for(qid: str, timeout: float | None) -> None:
+def default_source() -> str:
+    return os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
+
+
+def seconds(text: str) -> float:
+    """'90', '90s', '30m', '2h' or '1d' as seconds."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*", text)
+    if not m:
+        raise UsageError(f"cannot read the duration {text!r}. Use for example 90s, 30m, or 2h.")
+    return float(m[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def attachment(path: str) -> dict:
+    p = Path(path).expanduser()
+    try:
+        data = p.read_bytes()
+    except OSError as e:
+        raise UsageError(f"cannot read {path}: {e.strerror}") from None
+    if len(data) > MAX_ATTACHMENT:
+        raise UsageError(f"{path} is larger than 10 MB")
+    mime = mimetypes.guess_type(p.name)[0]
+    if mime is None:
+        try:
+            data.decode()
+            mime = "text/plain"  # for example a .diff or a .log
+        except UnicodeDecodeError:
+            mime = "application/octet-stream"
+    return {"name": p.name, "mime": mime, "data": base64.b64encode(data).decode()}
+
+
+def post_question(source: str, title: str, body: str = "", choices: list[str] = (), recommend: str | None = None,
+                  urgent: bool = False, re_id: str | None = None, link: str | None = None,
+                  default: str | None = None, deadline: str | None = None, attach: list[str] = (),
+                  retry_for: float = 30) -> tuple[dict, str | None]:
+    """Creates a question. Returns it and a note for the agent, or None."""
+    choices = list(choices)
+    if recommend is not None and recommend not in choices:
+        raise UsageError(f"recommend {recommend!r} must exactly match one of the choices")
+    note, deadline_in = None, None
+    if deadline is not None:
+        if setting("AGENT_ASK_DEADLINES", "deadlines", "off").lower() not in ("on", "1", "true", "yes"):
+            note = "deadlines are off for this project (AGENT_ASK_DEADLINES), so the question waits for an answer."
+            default = None
+        else:
+            deadline_in = seconds(deadline)
+            default = default if default is not None else recommend
+            if default is None:
+                raise UsageError("a deadline needs a default answer or a recommended choice")
+    elif default is not None:
+        raise UsageError("a default answer needs a deadline")
+    q = call("POST", "/questions", {
+        "id": secrets.token_hex(4), "source": source, "title": title, "body": body, "choices": choices,
+        "re": re_id, "recommended": recommend, "urgent": urgent, "link": link or os.environ.get("AGENT_ASK_LINK"),
+        "default_answer": default, "deadline_in": deadline_in, "session": SESSION,
+        "attachments": [attachment(a) for a in attach]}, timeout=60 if attach else 10, retry_for=retry_for)
+    return q, note
+
+
+def post_update(source: str, title: str, body: str = "", notify: bool = False, link: str | None = None,
+                retry_for: float = 30) -> dict:
+    return call("POST", "/updates", {"id": secrets.token_hex(4), "source": source, "title": title, "body": body,
+                                     "notify": notify, "link": link or os.environ.get("AGENT_ASK_LINK"),
+                                     "session": SESSION}, retry_for=retry_for)
+
+
+def wait_answer(qid: str, timeout: float | None) -> dict:
+    """Waits until the question closes or the timeout ends, and keeps waiting through server outages."""
     end = time.time() + timeout if timeout else None
     while True:
         wait = POLL if end is None else max(0, min(POLL, int(end - time.time())))
-        q = call("GET", f"/questions/{qid}?wait={wait}", timeout=wait + 10)
-        if q["status"] == "answered":
-            print(q["answer"])
-            sys.exit(0)
-        if q["status"] == "cancelled":
-            print(f"ask: question {qid} was cancelled or dismissed without an answer", file=sys.stderr)
-            sys.exit(2)
-        if end is not None and time.time() >= end:
-            print(qid)
-            print(f"ask: no answer yet. Run `ask --wait {qid}` to keep waiting.", file=sys.stderr)
-            sys.exit(3)
+        q = call("GET", f"/questions/{qid}?wait={wait}", timeout=wait + 10,
+                 retry_for=None if end is None else max(15.0, end - time.time()))
+        if q["status"] != "pending" or (end is not None and time.time() >= end):
+            return q
+
+
+def take_messages(source: str | None = None, session: str | None = None, timeout: float = 10,
+                  retry_for: float = 15) -> list[dict]:
+    """The unread messages from the user to this agent, oldest first. They count as read after this call."""
+    if not (source or session):
+        return []
+    query = urllib.parse.urlencode({"source": source or "", "session": session or "", "unread": "true"})
+    msgs = call("GET", f"/messages?{query}", timeout=timeout, retry_for=retry_for)
+    if msgs:  # a separate call, so a lost response leaves the messages unread instead of losing them
+        call("POST", "/messages/read", {"ids": [m["id"] for m in msgs]}, timeout=timeout, retry_for=retry_for)
+    return sorted(msgs, key=lambda m: m["created_at"])
+
+
+def format_messages(msgs: list[dict]) -> str:
+    return "\n".join(f"Message from the user ({datetime.fromtimestamp(m['created_at']):%H:%M}): {m['body']}"
+                     for m in msgs)
+
+
+def messages_or_empty(source: str) -> str:
+    """Messages are extra, so a failure to fetch them leaves them unread and does not fail the command."""
+    try:
+        return format_messages(take_messages(source))
+    except AskError:
+        return ""
+
+
+def finish(q: dict) -> None:
+    """Prints the outcome of a question for the CLI, and exits with its exit code."""
+    if q["status"] == "pending":
+        print(q["id"])
+        print(f"ask: no answer yet. Run `ask --wait {q['id']}` to keep waiting.", file=sys.stderr)
+        sys.exit(3)
+    if msgs := messages_or_empty(q["source"]):
+        print(msgs, file=sys.stderr)
+    if q["status"] == "answered":
+        print(q["answer"])
+        if q.get("auto"):
+            print("ask: nobody answered by the deadline, so the default answer applies.", file=sys.stderr)
+        sys.exit(0)
+    if q["status"] == "dismissed":
+        print(f"ask: the user dismissed question {q['id']} without an answer", file=sys.stderr)
+    else:
+        print(f"ask: question {q['id']} was withdrawn with ask --cancel", file=sys.stderr)
+    sys.exit(2)
+
+
+# Claude Code hooks. Each reads the hook's JSON on stdin. If anything fails, the hook prints nothing,
+# so Claude Code continues as if there were no hook.
+
+ALLOW = {"allow", "yes", "y", "ok", "approve", "approved"}
+
+
+def one_line(text: str, n: int) -> str:
+    line = (text.strip().splitlines() or [""])[0]
+    return line[:n] + "…" if len(line) > n or "\n" in text.strip() else line
+
+
+def fence(text: str, lang: str = "") -> str:
+    ticks = "`" * max(3, max((len(m) for m in re.findall(r"`+", text)), default=0) + 1)
+    return f"{ticks}{lang}\n{text}\n{ticks}"
+
+
+def permission_hook(data: dict, source: str, timeout: float) -> dict | None:
+    tool, args = data.get("tool_name") or "a tool", data.get("tool_input") or {}
+    path = args.get("file_path") or args.get("url") or args.get("pattern") or ""
+    if tool == "Bash" and isinstance(args.get("command"), str):
+        title = f"Allow Bash: {one_line(args['command'], 120)}?"
+        body = (f"{args['description']}\n\n" if args.get("description") else "") + fence(args["command"], "bash")
+    elif tool == "Edit" and isinstance(args.get("old_string"), str):
+        title = f"Allow Edit: {path}?"
+        diff = [f"-{l}" for l in args["old_string"].splitlines()] + [f"+{l}" for l in args.get("new_string", "").splitlines()]
+        body = f"`{path}`\n\n" + fence("\n".join(diff)[:50_000], "diff")
+    elif tool == "Write" and isinstance(args.get("content"), str):
+        title = f"Allow Write: {path}?"
+        body = f"`{path}`\n\n" + fence(args["content"][:50_000])
+    else:
+        title = f"Allow {tool}" + (f": {one_line(str(path), 120)}?" if path else "?")
+        body = fence(json.dumps(args, indent=2, ensure_ascii=False)[:50_000], "json")
+    body = f"Claude Code asks for permission in `{data.get('cwd', '')}`.\n\n{body}"
+    q, _ = post_question(source, title, body, ["Allow", "Deny"], urgent=True, retry_for=5)
+    q = wait_answer(q["id"], timeout)
+    if q["status"] == "pending":  # nobody answered: withdraw the question and let the terminal ask
+        call("POST", f"/questions/{q['id']}/cancel", retry_for=5)
+        return None
+    if q["status"] != "answered":  # dismissed: the terminal asks instead
+        return None
+    answer = q["answer"].strip()
+    if answer.lower().rstrip(".!") in ALLOW:
+        decision = {"behavior": "allow"}
+    elif answer.lower() == "deny":
+        decision = {"behavior": "deny", "message": "The user denied this in agent-ask."}
+    else:  # free text is a denial with feedback, for example "no, run the tests first"
+        decision = {"behavior": "deny", "message": f"The user denied this in agent-ask and said: {answer}"}
+    return {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}
+
+
+def inbox_hook(data: dict) -> dict | None:
+    # It runs after every tool call, so it must be fast and must never wait for a server that is down.
+    msgs = take_messages(session=data.get("session_id"), timeout=3, retry_for=0)
+    if not msgs:
+        return None
+    text = "The user sent you these messages through agent-ask. Read them before you continue:\n"
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                   "additionalContext": (text + format_messages(msgs))[:9000]}}
+
+
+def hook(event: str, timeout: float | None) -> None:
+    try:
+        data = json.load(sys.stdin)
+    except ValueError:
+        return
+    source = os.environ.get("AGENT_ASK_FROM") or os.path.basename(data.get("cwd") or os.getcwd())
+    try:
+        if event == "permission":
+            out = permission_hook(data, source, timeout or 540)
+        elif event == "notification":
+            post_update(source, one_line(data.get("message") or "Claude Code needs you", 300), notify=True,
+                        retry_for=5)
+            out = None
+        else:
+            out = inbox_hook(data)
+    except AskError as e:
+        print(f"ask: {e}", file=sys.stderr)
+        return
+    if out:
+        print(json.dumps(out))
+
+
+# MCP server: the same queue for agent tools that speak the Model Context Protocol (Cursor, Codex, goose).
+
+S = {"type": "string"}
+MCP_TOOLS = [
+    {"name": "ask_user",
+     "description": "Ask the human user one question and wait for the answer. Ask one decision per call. If no "
+                    "answer arrives within about a minute, the result gives the question id: call wait_for_answer "
+                    "with it, and do other work that does not depend on the answer in the meantime.",
+     "inputSchema": {"type": "object", "required": ["title"], "properties": {
+         "title": {**S, "description": "The question as one short line that ends with a question mark."},
+         "body": {**S, "description": "Markdown context: what you work on, why you are blocked, and what you "
+                                      "do with each answer."},
+         "choices": {"type": "array", "items": S, "description": "Quick-answer buttons. The user can still type "
+                                                                 "a free answer."},
+         "recommend": {**S, "description": "The choice you recommend. It must exactly match one of the choices."},
+         "urgent": {"type": "boolean", "description": "True only if you cannot do any other work until the user "
+                                                      "answers."},
+         "re": {**S, "description": "The id of an earlier question that this question follows up."},
+         "link": {**S, "description": "A URL for the user to open, for example the pull request."},
+         "default": {**S, "description": "The answer that applies if nobody answers by the deadline. If you leave "
+                                         "it out, the recommended choice applies."},
+         "deadline": {**S, "description": "How long to wait before the default answer applies, for example 30m "
+                                          "or 2h. The user's configuration can turn deadlines off."},
+         "attachments": {"type": "array", "items": S, "description": "Paths of files to attach, for example a "
+                                                                     "screenshot or a diff."},
+         "from": {**S, "description": "A name that identifies you, for example orchestrator/billing-refactor."}}}},
+    {"name": "wait_for_answer",
+     "description": "Keep waiting for the answer to a question that ask_user returned without an answer.",
+     "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": S}}},
+    {"name": "post_update",
+     "description": "Post a status update to the user's timeline. It returns at once. Post when you start a task, "
+                    "finish a milestone, or hit a problem that changes the plan. Never use it to ask a question.",
+     "inputSchema": {"type": "object", "required": ["title"], "properties": {
+         "title": {**S, "description": "One short line, for example 'Published the v2 API docs'."},
+         "body": {**S, "description": "Markdown details."},
+         "notify": {"type": "boolean", "description": "True to alert the user, for example when the whole task "
+                                                      "is finished or has failed."},
+         "link": {**S, "description": "A URL for the user to open."},
+         "from": {**S, "description": "The same name you use for your questions."}}}},
+    {"name": "cancel_question",
+     "description": "Withdraw a question that no longer needs an answer.",
+     "inputSchema": {"type": "object", "required": ["id"], "properties": {"id": S}}},
+    {"name": "check_messages",
+     "description": "Get the messages that the user sent to you. Check before you start a large step.",
+     "inputSchema": {"type": "object", "properties": {"from": {**S, "description": "Your name."}}}},
+]
+
+
+def mcp_outcome(q: dict, note: str | None) -> str:
+    lines = [f"Note: {note}"] if note else []
+    if q["status"] == "pending":
+        lines.append(f"No answer yet. The question id is {q['id']}. Call wait_for_answer with this id to keep "
+                     "waiting, and do other work that does not depend on the answer in the meantime.")
+    elif q["status"] == "answered":
+        lines.append(f"The user answered: {q['answer']}")
+        if q.get("auto"):
+            lines.append("Nobody answered by the deadline, so this is the default answer.")
+    elif q["status"] == "dismissed":
+        lines.append("The user dismissed the question without an answer. Do not ask it again. "
+                     "Choose the safe default or stop.")
+    else:
+        lines.append("The question was withdrawn.")
+    if q["status"] != "pending" and (msgs := messages_or_empty(q["source"])):
+        lines.append(msgs)
+    return "\n".join(lines)
+
+
+def mcp_call(name: str, args: dict, client: str) -> str:
+    source = args.get("from") or os.environ.get("AGENT_ASK_FROM") or client
+    wait = float(os.environ.get("AGENT_ASK_MCP_WAIT", "50"))  # under the tool-call timeout of most clients
+    if name == "ask_user":
+        q, note = post_question(source, args["title"], args.get("body", ""), args.get("choices") or [],
+                                args.get("recommend"), bool(args.get("urgent")), args.get("re"), args.get("link"),
+                                args.get("default"), args.get("deadline"), args.get("attachments") or [])
+        return mcp_outcome(wait_answer(q["id"], wait), note)
+    if name == "wait_for_answer":
+        return mcp_outcome(wait_answer(args["id"], wait), None)
+    if name == "post_update":
+        u = post_update(source, args["title"], args.get("body", ""), bool(args.get("notify")), args.get("link"))
+        return "\n".join(filter(None, [f"Posted update {u['id']}.", messages_or_empty(source)]))
+    if name == "cancel_question":
+        call("POST", f"/questions/{args['id']}/cancel")
+        return f"Withdrew question {args['id']}."
+    if name == "check_messages":
+        return format_messages(take_messages(source)) or "No messages."
+    raise AskError(f"unknown tool {name}")
+
+
+def mcp_serve() -> None:
+    lock = threading.Lock()
+    client = {"name": "mcp"}
+
+    def send(msg: dict) -> None:
+        with lock:
+            sys.stdout.write(json.dumps(msg) + "\n")
+            sys.stdout.flush()
+
+    def handle(msg: dict) -> None:
+        mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if method == "initialize":
+            client["name"] = (params.get("clientInfo") or {}).get("name") or "mcp"
+            result = {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {}}, "serverInfo": {"name": "agent-ask", "version": "2"},
+                      "instructions": "Use ask_user instead of a chat message when you need a decision from the "
+                                      "user, and post_update to report progress."}
+        elif method == "ping":
+            result = {}
+        elif method == "tools/list":
+            result = {"tools": MCP_TOOLS}
+        elif method == "tools/call":
+            try:
+                text, error = mcp_call(params.get("name"), params.get("arguments") or {}, client["name"]), False
+            except (AskError, KeyError, TypeError, ValueError) as e:  # KeyError: a required argument is missing
+                text, error = f"{type(e).__name__}: {e}" if not isinstance(e, AskError) else str(e), True
+            result = {"content": [{"type": "text", "text": text}], "isError": error}
+        else:
+            if mid is not None:  # notifications have no id and get no response
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"no method {method}"}})
+            return
+        if mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": result})
+
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(msg, dict):
+            # A thread per request, so a long wait does not hold up pings and other calls.
+            threading.Thread(target=handle, args=(msg,), daemon=True).start()
 
 
 def main() -> None:
@@ -76,38 +427,68 @@ def main() -> None:
     p.add_argument("-r", "--recommend", metavar="CHOICE", help="the choice you recommend. Must match a --choice.")
     p.add_argument("--urgent", action="store_true", help="you are blocked and cannot do other work until answered")
     p.add_argument("--re", help="id of an earlier question this one follows up")
+    p.add_argument("--link", metavar="URL", help="a URL for the user to open, e.g. the PR (default $AGENT_ASK_LINK)")
+    p.add_argument("-a", "--attach", metavar="PATH", action="append", default=[],
+                   help="attach a file, e.g. a screenshot or a diff. Repeat for more.")
+    p.add_argument("--deadline", metavar="DURATION",
+                   help="apply the default answer if nobody answers in this time, e.g. 30m or 2h")
+    p.add_argument("--default", metavar="ANSWER", help="the answer for --deadline (default: the --recommend choice)")
     p.add_argument("--no-wait", action="store_true", help="print the new id and exit at once")
     p.add_argument("--timeout", type=float, help="give up after this many seconds (exit 3)")
     p.add_argument("--wait", metavar="ID", help="wait for the answer to an existing question")
     p.add_argument("-u", "--update", metavar="TITLE", help="post a one-line status update (BODY optional) and exit")
+    p.add_argument("--notify", action="store_true", help="with --update: alert the user")
     p.add_argument("--cancel", metavar="ID", help="withdraw a question you no longer need answered")
+    p.add_argument("--inbox", action="store_true", help="print the messages the user sent to you")
+    p.add_argument("--hook", choices=["permission", "notification", "inbox"], help="run as a Claude Code hook")
+    p.add_argument("--mcp", action="store_true", help="run as an MCP server on stdin and stdout")
     a = p.parse_args()
+    try:
+        run(p, a)
+    except UsageError as e:
+        p.error(str(e))
+    except AskError as e:
+        sys.exit(f"ask: {e}")
 
+
+def run(p: argparse.ArgumentParser, a: argparse.Namespace) -> None:
+    if a.mcp:
+        return mcp_serve()
+    if a.hook:
+        return hook(a.hook, a.timeout)
     if a.cancel:
         call("POST", f"/questions/{a.cancel}/cancel")
         print(f"cancelled {a.cancel}")
         return
     if a.wait:
-        wait_for(a.wait, a.timeout)
+        finish(wait_answer(a.wait, a.timeout))
 
+    source = a.source or default_source()
+    if a.inbox:
+        if msgs := take_messages(source):
+            print(format_messages(msgs))
+        else:
+            print("ask: no messages", file=sys.stderr)
+        return
     body = a.body if a.body is not None else ("" if sys.stdin.isatty() else sys.stdin.read())
-    source = a.source or os.environ.get("AGENT_ASK_FROM") or os.path.basename(os.getcwd())
     if a.update:
-        u = call("POST", "/updates", {"source": source, "title": a.update, "body": body})
+        u = post_update(source, a.update, body, a.notify, a.link)
         print(f"posted update {u['id']}")
+        if msgs := messages_or_empty(source):
+            print(msgs)
         return
     if not a.title:
         p.error("--title is required when asking a question")
 
-    if a.recommend is not None and a.recommend not in a.choice:
-        p.error(f"--recommend {a.recommend!r} must exactly match one of the --choice values")
-
-    q = call("POST", "/questions", {"source": source, "title": a.title, "body": body, "choices": a.choice, "re": a.re, "recommended": a.recommend, "urgent": a.urgent})
+    q, note = post_question(source, a.title, body, a.choice, a.recommend, a.urgent, a.re, a.link, a.default,
+                            a.deadline, a.attach)
+    if note:
+        print(f"ask: {note}", file=sys.stderr)
     if a.no_wait:
         print(q["id"])
         return
     print(f"ask: waiting for answer to {q['id']}", file=sys.stderr)
-    wait_for(q["id"], a.timeout)
+    finish(wait_answer(q["id"], a.timeout))
 
 
 if __name__ == "__main__":

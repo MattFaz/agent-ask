@@ -20,6 +20,9 @@ If you recommend one of the choices, always add `--recommend "<choice>"` to the 
 - Set `--from` to a name that identifies you, for example `orchestrator/billing-refactor` or `orchestrator/api-tests`.
 - If you need a follow-up after an answer, ask a new question with `--re <id>` of the earlier one.
 - If the question stops mattering, withdraw it with `ask --cancel <id>`.
+- If the user must look at something, attach it with `--attach <path>`, for example a screenshot or a diff. Repeat the option for more files.
+- If there is a page that helps the user decide, add it with `--link <url>`, for example the pull request.
+- If a safe default exists and you can continue with it, add `--deadline 1h` with `--recommend` or `--default "<answer>"`. If nobody answers in time, the default applies, and stderr says so. The user can turn deadlines off for a project. Then `ask` says so on stderr and waits for the answer.
 - Do not ask about things you can find out yourself from the code, the docs, or a command.
 
 ## How to wait
@@ -55,7 +58,19 @@ ask --update "Published the v2 API docs" --from "orchestrator/docs-agent" <<'EOF
 EOF
 ```
 
+Add `--notify` only to the update that finishes the whole task or reports a failure that stops you. Without `--notify`, the user sees no alert.
+
 Never use an update to ask a question. The user does not answer updates. Use `ask` for questions.
+
+## Messages from the user
+
+The user can send you a message from the app, for example "skip the docs" or "stop after the tests". You get the messages as lines that start with `Message from the user`:
+
+- after the answer to a question, on stderr
+- after `ask --update`, on stdout
+- from `ask --inbox`, on stdout
+
+Run `ask --inbox --from "<your name>"` before you start a large step. Use the same `--from` value as for your questions. Follow a message as if the user typed it in your chat. If a message changes the plan, post an update that says what you do now.
 
 ## Examples
 
@@ -91,5 +106,5 @@ ask --from "orchestrator/billing-refactor" --re 3fa9c2d1 \
 |-|-|-|
 | 0 | The user answered. The answer is on stdout. | Act on it. |
 | 1 | Error, for example the server is not running. The message is on stderr. | Tell the user that agent-ask is down, then stop or ask in chat. |
-| 2 | The user dismissed the question, or someone cancelled it. | Do not ask the same question again. Choose the safe default or stop. |
+| 2 | The user dismissed the question, or it was withdrawn with `--cancel`. stderr says which. | Do not ask the same question again. Choose the safe default or stop. |
 | 3 | `--timeout` ran out. The id is on stdout. | Run `ask --wait <id>` to keep waiting. |

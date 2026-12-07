@@ -63,12 +63,21 @@ struct ContentView: View {
             } else if store.tab == .history, let q = store.selectedHistory {
                 HistoryView(q: q).id(q.id)
             } else if store.tab == .updates {
-                UpdatesFeed(entries: timeline.filter {
-                    (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
-                }, showSource: store.updateSource.isEmpty)
+                VStack(spacing: 0) {
+                    UpdatesFeed(entries: timeline.filter {
+                        (store.updateSource.isEmpty || $0.source == store.updateSource) && $0.matches(store.search)
+                    }, showSource: store.updateSource.isEmpty)
+                    if !store.updateSource.isEmpty {
+                        Divider()
+                        MessageComposer(source: store.updateSource).id(store.updateSource)
+                    }
+                }
             } else {
                 ContentUnavailableView("Select a question", systemImage: "questionmark.bubble")
             }
+        }
+        .overlay(alignment: .bottom) {
+            if store.lastClosed != nil { UndoBar() }
         }
         .searchable(text: $store.search, placement: .sidebar, prompt: "Search")
         .onChange(of: store.tab) { Task { await store.refresh() } }
@@ -83,7 +92,9 @@ struct ContentView: View {
 }
 
 extension ContentView {
-    var timeline: [TimelineEntry] { TimelineEntry.build(updates: store.updates, questions: store.allQuestions) }
+    var timeline: [TimelineEntry] {
+        TimelineEntry.build(updates: store.updates, questions: store.allQuestions, messages: store.messages)
+    }
 
     @ViewBuilder var banner: some View {
         if store.baseURL == nil {
@@ -144,7 +155,7 @@ struct QuestionRow: View {
                 Text(q.title).lineLimit(2)
             }
             HStack(spacing: 4) {
-                if q.status != "pending" { StatusBadge(status: q.status) }
+                if q.status != "pending" { StatusBadge(q: q) }
                 if q.status == "pending" && !q.agentWaiting {
                     Image(systemName: "moon.zzz").foregroundStyle(.orange).help("The agent is not waiting")
                         .accessibilityLabel("Agent not waiting")
@@ -168,10 +179,12 @@ enum TimelineEntry: Identifiable {
     case update(Update)
     case asked(Question)
     case closed(Question)
+    case message(Message)
 
     var id: String {
         switch self {
         case .update(let u): return "u-\(u.id)"
+        case .message(let m): return "m-\(m.id)"
         case .asked(let q): return "a-\(q.id)"
         case .closed(let q): return "c-\(q.id)"
         }
@@ -180,6 +193,7 @@ enum TimelineEntry: Identifiable {
     var source: String {
         switch self {
         case .update(let u): return u.source
+        case .message(let m): return m.source
         case .asked(let q), .closed(let q): return q.source
         }
     }
@@ -187,6 +201,7 @@ enum TimelineEntry: Identifiable {
     var date: Date {
         switch self {
         case .update(let u): return u.created
+        case .message(let m): return m.created
         case .asked(let q): return q.created
         case .closed(let q): return q.closed ?? q.created
         }
@@ -195,14 +210,16 @@ enum TimelineEntry: Identifiable {
     func matches(_ search: String) -> Bool {
         switch self {
         case .update(let u): return u.matches(search)
+        case .message(let m): return m.matches(search)
         case .asked(let q), .closed(let q): return q.matches(search)
         }
     }
 
-    static func build(updates: [Update], questions: [Question]) -> [TimelineEntry] {
+    static func build(updates: [Update], questions: [Question], messages: [Message]) -> [TimelineEntry] {
         let asked = questions.map(TimelineEntry.asked)
         let closed = questions.filter { $0.closedAt != nil }.map(TimelineEntry.closed)
-        return (updates.map(TimelineEntry.update) + asked + closed).sorted { $0.date > $1.date }
+        return (updates.map(TimelineEntry.update) + asked + closed + messages.map(TimelineEntry.message))
+            .sorted { $0.date > $1.date }
     }
 }
 
@@ -305,6 +322,12 @@ struct TimelineRow: View {
                     Text(entry.source).font(.caption).foregroundStyle(.secondary)
                 }
                 if !detail.isEmpty { Markdown(text: detail) }
+                if case .update(let u) = entry, let url = u.linkURL { LinkButton(url: url) }
+                if case .message(let m) = entry {
+                    Label(m.readAt == nil ? "The agent has not read it yet." : "The agent read it.",
+                          systemImage: m.readAt == nil ? "tray" : "checkmark.message")
+                        .font(.caption).foregroundStyle(m.readAt == nil ? .orange : .green)
+                }
             }
         }
         .padding(.horizontal, 20)
@@ -314,14 +337,16 @@ struct TimelineRow: View {
     private var title: String {
         switch entry {
         case .update(let u): return u.title
+        case .message: return "You sent a message"
         case .asked(let q): return "Asked: \(q.title)"
-        case .closed(let q): return (q.status == "answered" ? "Answered: " : "Dismissed: ") + q.title
+        case .closed(let q): return "\(StatusBadge.name(q)): \(q.title)"
         }
     }
 
     private var detail: String {
         switch entry {
         case .update(let u): return u.body
+        case .message(let m): return m.body
         case .asked: return ""  // the full question is in Pending or History
         case .closed(let q): return q.answer ?? ""
         }
@@ -329,45 +354,88 @@ struct TimelineRow: View {
 
     @ViewBuilder private var icon: some View {
         switch entry {
-        case .update:
-            Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 4)
+        case .update(let u):
+            if u.notify == true {
+                Image(systemName: "bell.fill").foregroundStyle(.tint).font(.caption).accessibilityLabel("Alert")
+            } else {
+                Circle().fill(.tint).frame(width: 8, height: 8).padding(.top, 4)
+            }
+        case .message:
+            Image(systemName: "arrowshape.turn.up.right.fill").foregroundStyle(.blue).accessibilityLabel("Your message")
         case .asked(let q):
             Image(systemName: "questionmark.bubble.fill").foregroundStyle(q.urgent ? .red : .orange)
         case .closed(let q):
-            StatusBadge(status: q.status)
+            StatusBadge(q: q)
         }
     }
 }
 
 struct StatusBadge: View {
-    let status: String
+    let q: Question
+
+    static func name(_ q: Question) -> String {
+        switch q.status {
+        case "answered": return q.auto == true ? "Default applied" : "Answered"
+        case "dismissed": return "Dismissed"
+        default: return "Withdrawn"
+        }
+    }
+
     var body: some View {
-        let answered = status == "answered"
-        Label(answered ? "Answered" : "Dismissed",
-              systemImage: answered ? "checkmark.circle.fill" : "xmark.circle.fill")
+        let (icon, color): (String, Color) = switch q.status {
+        case "answered": (q.auto == true ? "timer" : "checkmark.circle.fill", .green)
+        case "dismissed": ("xmark.circle.fill", .secondary)
+        default: ("arrow.uturn.backward.circle.fill", .secondary)  // the agent withdrew it
+        }
+        Label(Self.name(q), systemImage: icon)
             .labelStyle(.iconOnly)
-            .foregroundStyle(answered ? .green : .secondary)
-            .help(answered ? "Answered" : "Dismissed or cancelled")
+            .foregroundStyle(color)
+            .help(Self.name(q))
     }
 }
 
 struct QuestionHeader: View {
     let q: Question
+    @Environment(Store.self) private var store
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(q.title).font(.title2.bold()).textSelection(.enabled)
             HStack(spacing: 6) {
                 Label(q.source, systemImage: "cpu")
                 Text("asked \(q.created, style: .relative) ago")
-                if let re = q.re { Text("follows up \(re)") }
+                if let re = q.re, q.reTitle == nil { Text("follows up \(re)") }
                 Text("id \(q.id)").monospaced().textSelection(.enabled)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+            if let reTitle = q.reTitle {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Follows up: \(reTitle)").font(.callout.weight(.semibold))
+                    Text(q.reAnswer.map { "You answered: \($0)" } ?? "That question has no answer.")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(4)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+                .textSelection(.enabled)
+            }
+            if let url = q.linkURL { LinkButton(url: url) }
             if let rec = q.recommended {
                 Label("Recommends: \(rec)", systemImage: "star.fill")
                     .font(.callout)
                     .foregroundStyle(.orange)
+            }
+            if q.status == "pending", let deadline = q.deadlineDate, let answer = q.defaultAnswer {
+                HStack(alignment: .firstTextBaseline) {
+                    Label("If you do not answer by \(deadline.formatted(date: Calendar.current.isDateInToday(deadline) ? .omitted : .abbreviated, time: .shortened)), the agent proceeds with “\(answer)”.",
+                          systemImage: "timer")
+                        .foregroundStyle(.orange)
+                        .lineLimit(3)
+                    Button("Keep Waiting") { Task { await store.clearDeadline(q.id) } }
+                        .help("Turn off the deadline. The question then waits for your answer.")
+                }
+                .font(.callout)
             }
             Group {
                 if q.urgent {
@@ -411,19 +479,30 @@ struct Markdown: View {
 
 struct HistoryView: View {
     let q: Question
+    @Environment(Store.self) private var store
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 QuestionHeader(q: q)
                 if !q.body.isEmpty { Markdown(text: q.body) }
+                AttachmentList(files: q.files)
                 Divider()
                 HStack {
-                    StatusBadge(status: q.status).labelStyle(.titleAndIcon).font(.headline)
+                    StatusBadge(q: q).labelStyle(.titleAndIcon).font(.headline)
                     if let closed = q.closed {
                         Text(closed, format: .dateTime.month().day().hour().minute())
                             .font(.caption).foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    if q.undoable {
+                        Button("Undo") { Task { await store.undo(q.id) } }
+                            .help("The agent has not received this yet. Undo returns the question to Pending.")
+                    }
+                }
+                if q.auto == true {
+                    Text("Nobody answered by the deadline, so the default answer applied.")
+                        .font(.callout).foregroundStyle(.secondary)
                 }
                 if let answer = q.answer {
                     Markdown(text: answer)
@@ -461,6 +540,7 @@ struct QuestionView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     QuestionHeader(q: q)
                     if !q.body.isEmpty { Markdown(text: q.body) }
+                    AttachmentList(files: q.files)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(20)
@@ -496,7 +576,7 @@ struct QuestionView: View {
                     .accessibilityLabel("Reply")
                 HStack {
                     Button("Dismiss", role: .destructive) { Task { await store.dismiss(q.id) } }
-                        .help("Close without answering. The agent gets exit code 2.")
+                        .help("Close without answering. The agent learns that you dismissed it.")
                     Spacer()
                     Text("⌘↩ to send").font(.caption).foregroundStyle(.secondary)
                     Button("Send") { send(draft.wrappedValue) }
@@ -518,5 +598,158 @@ struct QuestionView: View {
             await store.answer(q.id, text)
             sending = false
         }
+    }
+}
+
+struct LinkButton: View {
+    let url: URL
+    var body: some View {
+        Link(destination: url) {
+            Label(url.host() ?? url.absoluteString, systemImage: "arrow.up.right.square")
+        }
+        .font(.callout)
+        .help(url.absoluteString)
+    }
+}
+
+/// Shows for a few seconds after you answer or dismiss a question, while the agent cannot have it yet.
+struct UndoBar: View {
+    @Environment(Store.self) private var store
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+            if let q = store.lastClosed, let until = q.undoUntil, context.date.timeIntervalSince1970 < until {
+                HStack {
+                    Text("\(q.status == "dismissed" ? "Dismissed" : "Answered") “\(q.title)”").lineLimit(1)
+                    Spacer()
+                    Button("Undo") { Task { await store.undo(q.id) } }
+                        .accessibilityIdentifier("undo")
+                }
+                .padding(10)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .shadow(radius: 4)
+                .padding(12)
+                .frame(maxWidth: 520)
+            }
+        }
+    }
+}
+
+/// Write a message to an agent. The agent gets it the next time it runs `ask`, or after its next tool call
+/// if the inbox hook is set up.
+struct MessageComposer: View {
+    let source: String
+    @Environment(Store.self) private var store
+    @State private var text = ""
+    @State private var sending = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom) {
+                TextField("Message to \(source)", text: $text, axis: .vertical)
+                    .lineLimit(1...6)
+                    .textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("message.text")
+                Button("Send") { send() }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Text("The agent gets your message the next time it runs ask.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+    }
+
+    private func send() {
+        sending = true
+        Task {
+            if await store.sendMessage(to: source, text) { text = "" }
+            sending = false
+        }
+    }
+}
+
+struct AttachmentList: View {
+    let files: [Attachment]
+    var body: some View {
+        ForEach(files) { AttachmentView(a: $0) }
+    }
+}
+
+/// An image shows inline. A text file, for example a diff, shows its first lines. Every file can be opened.
+struct AttachmentView: View {
+    let a: Attachment
+    @Environment(Store.self) private var store
+    @State private var url: URL?
+    @State private var image: Image?
+    @State private var text: AttributedString?
+    @State private var error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Label(a.name, systemImage: a.isImage ? "photo" : "doc.text").font(.callout.weight(.semibold))
+                Text(ByteCountFormatter.string(fromByteCount: Int64(a.size), countStyle: .file))
+                    .font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if let url {
+                    #if os(macOS)
+                    Button("Open") { NSWorkspace.shared.open(url) }
+                    #else
+                    ShareLink(item: url)
+                    #endif
+                }
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            } else if let image {
+                image.resizable().scaledToFit().frame(maxHeight: 420, alignment: .leading)
+            } else if let text {
+                ScrollView(.horizontal) {
+                    Text(text).font(.system(.callout, design: .monospaced)).textSelection(.enabled).padding(8)
+                }
+                .background(RoundedRectangle(cornerRadius: 6).fill(.quaternary))
+            }
+        }
+        .task(id: a.id) { await load() }
+    }
+
+    private func load() async {
+        do {
+            let file = try await store.file(for: a)
+            url = file
+            if a.isImage {
+                #if os(macOS)
+                image = NSImage(contentsOf: file).map(Image.init(nsImage:))
+                #else
+                image = UIImage(contentsOfFile: file.path).map(Image.init(uiImage:))
+                #endif
+            } else if a.isText, let content = try? String(contentsOf: file, encoding: .utf8) {
+                let diff = a.name.hasSuffix(".diff") || a.name.hasSuffix(".patch") || content.contains("\n@@ ")
+                text = Self.styled(content, diff: diff)
+            }
+        } catch {
+            self.error = "Could not load \(a.name): \(error.localizedDescription)"
+        }
+    }
+
+    /// The first 400 lines. In a diff, added lines are green and removed lines are red.
+    static func styled(_ content: String, diff: Bool) -> AttributedString {
+        let lines = content.trimmingCharacters(in: .newlines).split(separator: "\n", omittingEmptySubsequences: false)
+        var out = AttributedString()
+        for (i, line) in lines.prefix(400).enumerated() {
+            var part = AttributedString(String(line) + (i < lines.count - 1 ? "\n" : ""))
+            if diff && line.hasPrefix("+") && !line.hasPrefix("+++") {
+                part.foregroundColor = .green
+            } else if diff && line.hasPrefix("-") && !line.hasPrefix("---") {
+                part.foregroundColor = .red
+            } else if diff && line.hasPrefix("@@") {
+                part.foregroundColor = .secondary
+            }
+            out += part
+        }
+        if lines.count > 400 { out += AttributedString("\n… \(lines.count - 400) more lines. Open the file to see all.") }
+        return out
     }
 }

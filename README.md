@@ -2,7 +2,7 @@
 
 agent-ask is a question queue between AI agents and you. An agent runs `ask` with one question. The question appears in a macOS menu bar app with markdown formatting. You answer it, and `ask` prints your answer for the agent to use.
 
-Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent.
+Agents can also post status updates with `ask --update`. The app shows them as a timeline, which you can filter by agent. From the timeline, you can send a message to an agent. The agent gets it the next time it runs `ask`.
 
 An iPhone app shows the same questions and updates. The server can run on your Mac, or in a container on another host, for example a NAS.
 
@@ -21,7 +21,7 @@ agent ──ask──▶ server (FastAPI + SQLite) ◀──── Agent Ask app
 
 There are four parts:
 
-- `bin/ask` is a Python CLI with no dependencies. It sends a question and waits for the answer.
+- `bin/ask` is a Python CLI with no dependencies. It sends a question and waits for the answer. It also runs as a Claude Code hook and as an MCP server.
 - `server/ask_server.py` is a FastAPI server that stores questions in SQLite. It listens on port 7317.
 - `app/` holds two SwiftUI apps that share their views. The macOS menu bar app shows pending questions and sends a notification for each new one. The iOS app connects to the server over your local network or the internet.
 - `skill/SKILL.md` is a Claude Code skill that teaches agents how to use `ask`.
@@ -139,21 +139,69 @@ EOF
 
 The command waits. After you click a choice or send a reply in the app, your answer appears on stdout.
 
+If the server restarts or the network drops while `ask` waits, `ask` retries until the server is back. The question keeps its id, and the agent gets the answer when it arrives.
+
+A question can also have a link, attachments, and a deadline:
+
+```bash
+ask --from "my-agent" --title "Does the new header look right?" \
+    --link "https://github.com/me/app/pull/42" \
+    --attach header.png --attach change.diff \
+    --choice "Ship it" --choice "Change it" --recommend "Ship it" --deadline 2h \
+    "Screenshot and diff are attached."
+```
+
+- `--link` adds a button that opens the URL, for example the pull request or the agent's terminal.
+- `--attach` adds a file of up to 10 MB. The app shows images inline and shows the first lines of a text file. A diff gets green and red lines.
+- `--deadline` applies a default answer if nobody answers in time. The default is the `--recommend` choice, or the value of `--default`. Deadlines are off until you turn them on. See [Deadlines](#deadlines).
+
 ## Post a status update
 
 ```bash
 ask --update "Published the v2 API docs" --from "my-agent" "Next: I add the migration guide."
 ```
 
-The command returns at once. Updates do not send notifications and do not wait for an answer.
+The command returns at once and does not wait for an answer. An update does not alert you, unless the agent adds `--notify`, for example when the whole task is finished or has failed. The Mac shows a notification for it, and the iPhone gets a push alert.
+
+## Send a message to an agent
+
+On the Timeline tab, select an agent in the sidebar. Type a message at the bottom and click Send. The agent gets the message the next time it runs `ask`:
+
+- After a question closes, `ask` prints the messages on stderr, after the answer.
+- After an update, `ask --update` prints the messages on stdout.
+- `ask --inbox` prints the messages on stdout. The skill tells agents to run it before a large step.
+
+With the inbox hook, a Claude Code agent gets your message after its next tool call. See [Claude Code hooks](#claude-code-hooks). The timeline shows whether the agent read each message.
+
+## Deadlines
+
+A deadline lets an agent continue without you. If nobody answers in time, the default answer applies, and `ask` prints a note on stderr. The question then shows "Default applied" in History.
+
+Deadlines are off by default, so every question waits for your answer. To turn them on for all projects, run this command:
+
+```bash
+echo on > ~/.agent-ask/deadlines
+```
+
+To turn them on or off for one project, set `AGENT_ASK_DEADLINES` to `on` or `off` in that project. The variable overrides the file. For Claude Code, put it in the project's `.claude/settings.local.json`:
+
+```json
+{ "env": { "AGENT_ASK_DEADLINES": "on" } }
+```
+
+If deadlines are off, `ask` ignores `--deadline`, tells the agent on stderr, and waits for your answer. In the app, a question with a deadline shows the time and the default answer. Click Keep Waiting to remove the deadline from that question.
 
 ## Answer questions
 
 Click the question-bubble icon in the menu bar. The icon shows the number of pending questions. The window has three tabs:
 
 - Pending lists open questions, grouped by agent. Urgent questions come first and have a red mark. If the agent recommends a choice, that button is orange with a star. Click a choice button, or type a reply and press ⌘↩. Dismiss closes a question without an answer.
-- History lists answered and dismissed questions, newest first, with your answers.
-- Timeline shows the status updates and the question events (asked, answered, dismissed), grouped by day. Select an agent in the sidebar to see only its events.
+- History lists closed questions, newest first, with your answers. Each one shows whether you answered it, you dismissed it, the agent withdrew it, or its default answer applied.
+- Timeline shows the status updates, your messages, and the question events, grouped by day. Select an agent in the sidebar to see only its events and to send it a message.
+
+A follow-up question (`--re`) shows the earlier question and your answer to it above its body.
+
+After you answer or dismiss a question, an Undo bar shows for 5 seconds. During that time, the agent does not get your answer. Undo returns the question to Pending. After the 5 seconds, History has an Undo button until the agent picks up the answer. Undo also removes the deadline of the question.
 
 Each question shows whether its agent still waits for the answer. An agent waits while `ask` runs. If the agent stopped, for example because its session ended, the question shows a moon icon and the time the agent was last seen. After an answer, History shows whether the agent picked it up.
 
@@ -212,10 +260,14 @@ The push goes through Apple, so the server host needs internet access. The iPhon
 ## CLI reference
 
 ```
-ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--urgent] [--re ID] [--no-wait] [--timeout SECONDS] [BODY]
+ask --title TITLE [--from NAME] [--choice TEXT]... [--recommend CHOICE] [--urgent] [--re ID] [--link URL]
+    [--attach PATH]... [--deadline DURATION] [--default ANSWER] [--no-wait] [--timeout SECONDS] [BODY]
 ask --wait ID [--timeout SECONDS]
 ask --cancel ID
-ask --update TITLE [--from NAME] [BODY]
+ask --update TITLE [--from NAME] [--notify] [--link URL] [BODY]
+ask --inbox [--from NAME]
+ask --hook permission|notification|inbox [--timeout SECONDS]
+ask --mcp
 ```
 
 | Option | Meaning |
@@ -227,17 +279,25 @@ ask --update TITLE [--from NAME] [BODY]
 | `-r`, `--recommend` | The choice that the agent recommends. It must exactly match one of the `--choice` values. The app marks it with a star. |
 | `--urgent` | The agent cannot do any other work until you answer. The app lists the question first, and the notification is time-sensitive. |
 | `--re` | The id of an earlier question that this question follows up. |
+| `--link` | A URL that the app shows as a button. The default is `$AGENT_ASK_LINK`. |
+| `-a`, `--attach` | A file to attach, up to 10 MB. Repeat the option for more files, up to 10. |
+| `--deadline` | Apply the default answer if nobody answers in this time, for example `90s`, `30m`, or `2h`. Deadlines must be on. See [Deadlines](#deadlines). |
+| `--default` | The answer for `--deadline`. The default is the `--recommend` choice. |
 | `--no-wait` | Print the new id and exit at once. |
 | `--timeout` | Stop waiting after this many seconds. |
 | `--wait` | Wait for the answer to an existing question. |
 | `--cancel` | Withdraw a question that no longer needs an answer. |
 | `-u`, `--update` | Post a status update with this title, then exit. `BODY` is optional. |
+| `--notify` | With `--update`: alert the user on the Mac and the iPhone. |
+| `--inbox` | Print the messages that the user sent to this agent, then exit. |
+| `--hook` | Run as a Claude Code hook. See [Claude Code hooks](#claude-code-hooks). |
+| `--mcp` | Run as an MCP server on stdin and stdout. See [MCP clients](#mcp-clients). |
 
 | Exit code | Meaning |
 |-|-|
 | 0 | You answered. The answer is on stdout. |
 | 1 | Error, for example the server is not running. The message is on stderr. |
-| 2 | You dismissed the question, or the agent cancelled it. |
+| 2 | You dismissed the question, or the agent withdrew it with `--cancel`. The message on stderr says which. |
 | 3 | The timeout ran out. The id is on stdout. Run `ask --wait ID` to keep waiting. |
 
 ## Use it with AI agents
@@ -248,7 +308,57 @@ The installer puts the skill in `~/.claude/skills/agent-ask`. Claude Code loads 
 - Put context in the markdown body.
 - Run `ask` in the background, so the Bash tool does not time out while you think.
 
-For other agent tools, copy the text of `skill/SKILL.md` into their instructions.
+For other agent tools, use the MCP server, or copy the text of `skill/SKILL.md` into their instructions.
+
+### Claude Code hooks
+
+Three hooks connect Claude Code itself to the queue:
+
+- `ask --hook permission` sends each permission prompt to the app as an urgent question with Allow and Deny. A free-text answer denies the tool call and gives your text to Claude, for example "no, run the tests first". If nobody answers in 540 seconds, the hook withdraws the question, and Claude Code shows its normal prompt. Dismiss also returns the decision to Claude Code.
+- `ask --hook notification` posts an alerting update when Claude Code waits for your input.
+- `ask --hook inbox` gives your messages to the agent after each tool call. It finds the messages to every agent name that the session used. Each of its requests waits at most 3 seconds, and it never fails the tool call.
+
+To turn them on, add them to `~/.claude/settings.json`. Leave out the hooks that you do not want:
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      { "matcher": "*", "hooks": [{ "type": "command", "command": "$HOME/.local/bin/ask --hook permission --timeout 540", "timeout": 600 }] }
+    ],
+    "Notification": [
+      { "matcher": "idle_prompt", "hooks": [{ "type": "command", "command": "$HOME/.local/bin/ask --hook notification" }] }
+    ],
+    "PostToolUse": [
+      { "hooks": [{ "type": "command", "command": "$HOME/.local/bin/ask --hook inbox", "timeout": 10 }] }
+    ]
+  }
+}
+```
+
+The `timeout` of the permission hook must be longer than its `--timeout`, or Claude Code stops the hook before it can withdraw the question. The hooks name questions after the project folder. To use another name, set `AGENT_ASK_FROM`. The inbox hook sends one request to the server after each tool call. For a server on another host, this adds the round-trip time to each tool call.
+
+### MCP clients
+
+Cursor, Codex, goose, and other MCP clients can use the queue through `ask --mcp`. The server gives them the tools `ask_user`, `wait_for_answer`, `post_update`, `cancel_question`, and `check_messages`.
+
+Many clients stop a tool call after about 60 seconds. For this reason, `ask_user` waits 50 seconds. If no answer arrives, it returns the question id, and the agent calls `wait_for_answer` to keep waiting. To change the 50 seconds, set `AGENT_ASK_MCP_WAIT`.
+
+For Cursor, Claude Desktop, and other clients that use an `mcpServers` file:
+
+```json
+{ "mcpServers": { "agent-ask": { "command": "/Users/you/.local/bin/ask", "args": ["--mcp"] } } }
+```
+
+For Codex, in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.agent-ask]
+command = "/Users/you/.local/bin/ask"
+args = ["--mcp"]
+```
+
+If the agent does not pass `from`, its questions show under the client name, for example `cursor`.
 
 ## HTTP API
 
@@ -256,17 +366,32 @@ The CLI and the app use this API. You can call it directly from any language. Ev
 
 | Method and path | Purpose |
 |-|-|
-| `POST /questions` | Create a question. Body: `{"source", "title", "body", "choices", "recommended", "urgent", "re"}`. `recommended` must be one of `choices`. Returns the question with its `id`. |
-| `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `cancelled`, `closed` (answered or cancelled), or `all`. Pending lists urgent questions first. |
+| `POST /questions` | Create a question. Body: `{"id", "source", "title", "body", "choices", "recommended", "urgent", "re", "link", "default_answer", "deadline_in", "session", "attachments"}`. Only `source` and `title` are required. Returns the question with its `id`. |
+| `GET /questions?status=pending` | List questions. `status` is `pending`, `answered`, `dismissed`, `cancelled`, `closed` (not pending), or `all`. Pending lists urgent questions first. |
 | `GET /questions/{id}?wait=60` | Get one question. If it is still pending, the server waits up to `wait` seconds (maximum 120) for an answer. Only the asking agent calls this, so each call updates `last_seen`, and the first call after the answer sets `delivered_at`. |
 | `POST /questions/{id}/answer` | Answer a question. Body: `{"answer": "..."}`. If the question is already closed, returns 409. |
-| `POST /questions/{id}/cancel` | Close a question without an answer. |
-| `POST /updates` | Post a status update. Body: `{"source", "title", "body"}`. |
-| `GET /updates?source=NAME&limit=500` | List updates, newest first. `source` is optional. |
+| `POST /questions/{id}/dismiss` | The user closes a question without an answer. |
+| `POST /questions/{id}/cancel` | The agent withdraws its question. |
+| `POST /questions/{id}/undo` | Return an answered or dismissed question to pending. If the agent already has the answer, returns 409. |
+| `POST /questions/{id}/clear-deadline` | Remove the deadline, so the question waits for the user. |
+| `GET /attachments/{id}` | Download an attachment. |
+| `POST /updates` | Post a status update. Body: `{"id", "source", "title", "body", "notify", "link", "session"}`. |
+| `GET /updates?source=NAME&notify=true&limit=500` | List updates, newest first. `source` and `notify` are optional. |
+| `POST /messages` | Send a message to an agent. Body: `{"source", "body"}`. |
+| `GET /messages?source=NAME&unread=true` | List messages, newest first. `session=ID` instead of `source` selects the messages to every name that a Claude Code session used. |
+| `POST /messages/read` | Mark messages as read. Body: `{"ids": [...]}`. |
 | `POST /devices` | Register an iPhone for push. Body: `{"token", "sandbox"}`. The app calls this itself. |
 | `GET /pairing` | The addresses for the iPhone app and whether push is on. |
 
-A question also has these fields: `agent_waiting` is true while a long-poll is open or the agent polled in the last 90 seconds. `last_seen` and `delivered_at` are Unix times.
+Some fields need more detail:
+
+- `id` on `POST /questions` and `POST /updates` is optional, 8 to 32 hex characters. The CLI sets it, so a request sent again after a lost response does not make a second question.
+- `attachments` is a list of `{"name", "mime", "data"}`, where `data` is base64. The question lists them as `{"id", "name", "mime", "size"}`.
+- `deadline_in` is in seconds and needs `default_answer`. The question then has `deadline` as a Unix time. When the deadline passes, the question is answered with `auto` set to true.
+- `agent_waiting` is true while a long-poll is open or the agent polled in the last 90 seconds.
+- `re_title` and `re_answer` give the title and the answer of the question in `re`.
+- `undo_until` is the end of the undo window, as a Unix time. After it, undo still works until the agent picks up the answer.
+- `last_seen` and `delivered_at` are Unix times.
 
 While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 
@@ -283,6 +408,11 @@ While the server runs, interactive API docs are at `http://127.0.0.1:7317/docs`.
 | `AGENT_ASK_FROM` | CLI | Name of the current folder |
 | `AGENT_ASK_RETENTION_DAYS` | Server | `30`. The server deletes answered and dismissed questions and updates older than this, at start and then every hour. It never deletes pending questions. Set `0` to keep everything. |
 | `AGENT_ASK_WAITING_GRACE` | Server | `90`. Seconds after its last poll that an agent still counts as waiting. |
+| `AGENT_ASK_UNDO_SECONDS` | Server | `5`. Seconds that an answer waits before a waiting agent gets it, so that you can undo it. |
+| `AGENT_ASK_DEADLINES` | CLI | The contents of `~/.agent-ask/deadlines`, or else `off`. Set `on` to let `--deadline` apply default answers. |
+| `AGENT_ASK_LINK` | CLI | None. The default for `--link`, for example a link to the agent's terminal that an orchestrator sets. |
+| `AGENT_ASK_MCP_WAIT` | CLI | `50`. Seconds that the MCP tools wait for an answer before they return the question id. |
+| `CLAUDE_CODE_SESSION_ID` | CLI | Set by Claude Code. The CLI stores it with questions and updates, so the inbox hook can find the messages for the session. |
 
 To set a server variable, run the installer with it, for example `AGENT_ASK_RETENTION_DAYS=90 ./install.sh`. The installer writes the variable into the launchd plist. Run the installer with the same variables each time, because it writes a new plist.
 

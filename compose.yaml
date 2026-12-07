@@ -13,6 +13,7 @@ services:
       AGENT_ASK_PUBLIC_URL: https://ask.example.com  # the address of your reverse proxy
       # AGENT_ASK_TOKEN: ""  # at least 32 characters. If unset, the server makes /data/token on first start.
       # AGENT_ASK_RETENTION_DAYS: "30"
+      # AGENT_ASK_UNDO_SECONDS: "5"  # how long you can undo an answer before a waiting agent gets it
 
 volumes:
   agent-ask-data:

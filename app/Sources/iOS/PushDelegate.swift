@@ -49,8 +49,12 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
             if let rec = info["recommended"] as? String { await store.answer(id, rec) }
         case UNNotificationDefaultActionIdentifier:
             await MainActor.run {
-                store.tab = .pending
-                store.selection = id
+                if info["kind"] as? String == "update" {
+                    store.tab = .updates
+                } else {
+                    store.tab = .pending
+                    store.selection = id
+                }
             }
         default:
             break

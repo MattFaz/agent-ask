@@ -33,6 +33,17 @@ enum Notifier {
         center.add(UNNotificationRequest(identifier: q.id, content: content, trigger: nil))
     }
 
+    static func post(_ u: Update) {
+        let content = UNMutableNotificationContent()
+        content.title = u.title
+        content.subtitle = u.source
+        content.body = String(u.body.prefix(200))
+        content.sound = .default
+        content.threadIdentifier = u.source
+        content.userInfo = ["id": u.id, "kind": "update", "source": u.source]
+        center.add(UNNotificationRequest(identifier: "u-\(u.id)", content: content, trigger: nil))
+    }
+
     static func remove(_ ids: [String]) {
         center.removeDeliveredNotifications(withIdentifiers: ids)
     }
@@ -55,6 +66,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                                 withCompletionHandler done: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
         guard let id = info["id"] as? String else { return done() }
+        if info["kind"] as? String == "update" {
+            Task { @MainActor in
+                Store.shared.tab = .updates
+                Store.shared.updateSource = info["source"] as? String ?? ""
+                Store.shared.openMain?()
+                NSApp.activate()
+                done()
+            }
+            return
+        }
         let choices = info["choices"] as? [String] ?? []
         let action = response.actionIdentifier
         Task { @MainActor in

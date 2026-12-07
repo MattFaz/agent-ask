@@ -22,7 +22,7 @@ rm -f "$HOME/.agent-ask/url"
 echo "Server: launchd agent $LABEL"
 # Pass server variables set for this install on to launchd, for example AGENT_ASK_RETENTION_DAYS=90 ./install.sh
 ENV_XML=""
-for v in AGENT_ASK_HOST AGENT_ASK_PORT AGENT_ASK_DB AGENT_ASK_RETENTION_DAYS AGENT_ASK_WAITING_GRACE; do
+for v in AGENT_ASK_HOST AGENT_ASK_PORT AGENT_ASK_DB AGENT_ASK_RETENTION_DAYS AGENT_ASK_WAITING_GRACE AGENT_ASK_UNDO_SECONDS; do
   [ -n "$(printenv "$v")" ] || continue
   ENV_XML="$ENV_XML<key>$v</key><string>$(printenv "$v")</string>"
 done

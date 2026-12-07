@@ -6,6 +6,7 @@
 """agent-ask server: a queue of questions from AI agents, answered by a human, one at a time."""
 
 import asyncio
+import base64
 import json
 import os
 import secrets
@@ -15,12 +16,13 @@ import time
 from pathlib import Path
 
 from contextlib import asynccontextmanager
+from urllib.parse import quote
 
 import httpx
 import jwt
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, model_validator
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 DB_PATH = Path(os.environ.get("AGENT_ASK_DB", "~/.agent-ask/asks.db")).expanduser()
 PORT = int(os.environ.get("AGENT_ASK_PORT", "7317"))
@@ -31,10 +33,14 @@ MAX_WAIT = 120  # seconds one long-poll request can hold open
 # An agent counts as waiting while a long-poll is open, or if it polled within this many seconds.
 WAITING_GRACE = float(os.environ.get("AGENT_ASK_WAITING_GRACE", "90"))
 RETENTION_DAYS = float(os.environ.get("AGENT_ASK_RETENTION_DAYS", "30"))  # 0 keeps everything
+# An answer or a dismissal reaches a waiting agent only after this many seconds, so the user can undo it.
+UNDO_SECONDS = float(os.environ.get("AGENT_ASK_UNDO_SECONDS", "5"))
 APNS_CONFIG = DB_PATH.parent / "apns.json"
+MAX_ATTACHMENT = 10 * 1024 * 1024  # bytes per file
 
 waiters: dict[str, asyncio.Event] = {}
 listening: dict[str, int] = {}  # question id -> long-polls open right now
+loop: asyncio.AbstractEventLoop | None = None
 
 
 def db() -> sqlite3.Connection:
@@ -74,18 +80,44 @@ def init_db() -> None:
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_updates ON updates(created_at)")
         conn.execute(
+            """CREATE TABLE IF NOT EXISTS messages (
+                id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                read_at REAL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages ON messages(source, read_at)")
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                question_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            )"""
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_attachments ON attachments(question_id)")
+        conn.execute(
             """CREATE TABLE IF NOT EXISTS devices (
                 token TEXT PRIMARY KEY,
                 sandbox INTEGER NOT NULL,
                 created_at REAL NOT NULL
             )"""
         )
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
         # Columns added after the first release. Older databases gain them here.
-        for col, kind in [("recommended", "TEXT"), ("urgent", "INTEGER NOT NULL DEFAULT 0"),
-                          ("last_seen", "REAL"), ("delivered_at", "REAL")]:
-            if col not in cols:
-                conn.execute(f"ALTER TABLE questions ADD COLUMN {col} {kind}")
+        for table, new in [("questions", [("recommended", "TEXT"), ("urgent", "INTEGER NOT NULL DEFAULT 0"),
+                                          ("last_seen", "REAL"), ("delivered_at", "REAL"), ("link", "TEXT"),
+                                          ("default_answer", "TEXT"), ("deadline", "REAL"),
+                                          ("auto", "INTEGER NOT NULL DEFAULT 0"), ("session", "TEXT")]),
+                           ("updates", [("notify", "INTEGER NOT NULL DEFAULT 0"), ("link", "TEXT"),
+                                        ("session", "TEXT")])]:
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for col, kind in new:
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {kind}")
 
 
 init_db()
@@ -99,6 +131,8 @@ def prune() -> int:
     with db() as conn:
         n = conn.execute("DELETE FROM questions WHERE status != 'pending' AND closed_at < ?", (cutoff,)).rowcount
         n += conn.execute("DELETE FROM updates WHERE created_at < ?", (cutoff,)).rowcount
+        n += conn.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,)).rowcount
+        conn.execute("DELETE FROM attachments WHERE question_id NOT IN (SELECT id FROM questions)")
     return n
 
 
@@ -110,6 +144,8 @@ async def prune_hourly() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    global loop
+    loop = asyncio.get_running_loop()
     task = asyncio.create_task(prune_hourly())
     yield
     task.cancel()
@@ -185,7 +221,7 @@ class Push:
         return self.token[0]
 
     @staticmethod
-    def payload(q: dict) -> dict:
+    def question_payload(q: dict) -> dict:
         subtitle = q["source"] + (f" · recommends {q['recommended']}" if q["recommended"] else "")
         return {
             "aps": {
@@ -196,10 +232,24 @@ class Push:
                 "interruption-level": "time-sensitive" if q["urgent"] else "active",
             },
             "id": q["id"],
+            "kind": "question",
             "recommended": q["recommended"],
         }
 
-    async def send(self, q: dict) -> None:
+    @staticmethod
+    def update_payload(u: dict) -> dict:
+        return {
+            "aps": {
+                "alert": {"title": u["title"], "subtitle": u["source"], "body": u["body"][:300]},
+                "sound": "default",
+                "category": "update",
+                "thread-id": u["source"],
+            },
+            "id": u["id"],
+            "kind": "update",
+        }
+
+    async def send(self, payload: dict, collapse_id: str) -> None:
         if not self.enabled:
             return
         self.client = self.client or httpx.AsyncClient(http2=True, timeout=10)
@@ -209,9 +259,9 @@ class Push:
             host = "api.sandbox.push.apple.com" if d["sandbox"] else "api.push.apple.com"
             try:
                 r = await self.client.post(
-                    f"https://{host}/3/device/{d['token']}", json=self.payload(q),
+                    f"https://{host}/3/device/{d['token']}", json=payload,
                     headers={"authorization": f"bearer {self.bearer()}", "apns-topic": self.config["topic"],
-                             "apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": q["id"]})
+                             "apns-push-type": "alert", "apns-priority": "10", "apns-collapse-id": collapse_id})
             except httpx.HTTPError as e:
                 print(f"push to {d['token'][:8]}… failed: {e}", flush=True)
                 continue
@@ -225,7 +275,30 @@ class Push:
 push = Push()
 
 
+LINK = r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$"  # any URL scheme: https, a terminal's own scheme, file
+CLIENT_ID = "^[0-9a-f]{8,32}$"
+
+
+class NewAttachment(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    mime: str = Field(default="application/octet-stream", min_length=1, max_length=100)
+    data: str = Field(max_length=MAX_ATTACHMENT * 4 // 3 + 4)  # base64
+
+    @field_validator("data")
+    @classmethod
+    def is_base64(cls, v: str) -> str:
+        try:
+            size = len(base64.b64decode(v, validate=True))
+        except ValueError:
+            raise ValueError("data must be base64") from None
+        if size > MAX_ATTACHMENT:
+            raise ValueError("an attachment can be at most 10 MB")
+        return v
+
+
 class NewQuestion(BaseModel):
+    # Clients set the id, so a request sent again after a lost response does not make a second question.
+    id: str | None = Field(default=None, pattern=CLIENT_ID)
     source: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=300)
     body: str = Field(default="", max_length=200_000)
@@ -233,18 +306,38 @@ class NewQuestion(BaseModel):
     re: str | None = Field(default=None, max_length=64)
     recommended: str | None = Field(default=None, max_length=300)
     urgent: bool = False
+    link: str | None = Field(default=None, max_length=2000, pattern=LINK)
+    default_answer: str | None = Field(default=None, min_length=1, max_length=200_000)
+    deadline_in: float | None = Field(default=None, gt=0, le=30 * 86400)  # seconds from now
+    session: str | None = Field(default=None, max_length=200)
+    attachments: list[NewAttachment] = Field(default_factory=list, max_length=10)
 
     @model_validator(mode="after")
-    def recommended_is_a_choice(self):
+    def check(self):
         if self.recommended is not None and self.recommended not in self.choices:
             raise ValueError("recommended must be one of the choices")
+        if self.deadline_in is not None and self.default_answer is None:
+            raise ValueError("deadline_in needs a default_answer")
         return self
 
 
 class NewUpdate(BaseModel):
+    id: str | None = Field(default=None, pattern=CLIENT_ID)
     source: str = Field(min_length=1, max_length=200)
     title: str = Field(min_length=1, max_length=300)
     body: str = Field(default="", max_length=200_000)
+    notify: bool = False
+    link: str | None = Field(default=None, max_length=2000, pattern=LINK)
+    session: str | None = Field(default=None, max_length=200)
+
+
+class NewMessage(BaseModel):
+    source: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=20_000)
+
+
+class ReadMessages(BaseModel):
+    ids: list[str] = Field(max_length=1000)
 
 
 class Device(BaseModel):
@@ -256,21 +349,51 @@ class Answer(BaseModel):
     answer: str = Field(min_length=1, max_length=200_000)
 
 
-def row_to_dict(row: sqlite3.Row) -> dict:
-    d = dict(row)
-    d["choices"] = json.loads(d["choices"])
-    d["urgent"] = bool(d["urgent"])
-    d["agent_waiting"] = d["status"] == "pending" and (
-        listening.get(d["id"], 0) > 0 or time.time() - (d["last_seen"] or 0) < WAITING_GRACE)
-    return d
+SELECT_Q = ("SELECT q.*, p.title AS re_title, p.answer AS re_answer FROM questions q "
+            "LEFT JOIN questions p ON p.id = q.re")
+UNDOABLE = ("answered", "dismissed")
+
+
+def to_dicts(rows: list[sqlite3.Row]) -> list[dict]:
+    """Questions as the API returns them, each with its list of attachments."""
+    out = []
+    for row in rows:
+        d = dict(row)
+        d["choices"] = json.loads(d["choices"])
+        d["urgent"], d["auto"] = bool(d["urgent"]), bool(d["auto"])
+        d["agent_waiting"] = d["status"] == "pending" and (
+            listening.get(d["id"], 0) > 0 or time.time() - (d["last_seen"] or 0) < WAITING_GRACE)
+        # The end of the window in which an undo always works. After it, undo works until the agent picks it up.
+        d["undo_until"] = (d["closed_at"] + UNDO_SECONDS
+                           if d["status"] in UNDOABLE and d["delivered_at"] is None else None)
+        d["attachments"] = []
+        out.append(d)
+    if out:
+        by_id = {d["id"]: d for d in out}
+        with db() as conn:
+            for a in conn.execute("SELECT id, question_id, name, mime, size FROM attachments WHERE question_id IN "
+                                  f"({','.join('?' * len(by_id))}) ORDER BY rowid", list(by_id)):
+                by_id[a["question_id"]]["attachments"].append(
+                    {"id": a["id"], "name": a["name"], "mime": a["mime"], "size": a["size"]})
+    return out
 
 
 def get_row(qid: str) -> dict:
     with db() as conn:
-        row = conn.execute("SELECT * FROM questions WHERE id = ?", (qid,)).fetchone()
+        row = conn.execute(SELECT_Q + " WHERE q.id = ?", (qid,)).fetchone()
     if row is None:
         raise HTTPException(404, f"no question with id {qid}")
-    return row_to_dict(row)
+    return to_dicts([row])[0]
+
+
+def wake(qid: str) -> None:
+    """Ends the open long-polls for a question. Safe from any thread: sync endpoints run in a thread pool."""
+    def set_event() -> None:
+        if ev := waiters.pop(qid, None):
+            ev.set()
+
+    if loop:
+        loop.call_soon_threadsafe(set_event)
 
 
 def close(qid: str, status: str, answer: str | None) -> dict:
@@ -282,71 +405,108 @@ def close(qid: str, status: str, answer: str | None) -> dict:
     if cur.rowcount == 0:
         q = get_row(qid)  # raises 404 if missing
         raise HTTPException(409, f"question {qid} is already {q['status']}")
-    ev = waiters.pop(qid, None)
-    if ev:
-        ev.set()
+    wake(qid)
     return get_row(qid)
+
+
+def expire_defaults() -> None:
+    """Answers each pending question whose deadline passed with its default answer."""
+    now = time.time()
+    with db() as conn:
+        ids = [r[0] for r in conn.execute("SELECT id FROM questions WHERE status = 'pending' AND deadline <= ?",
+                                          (now,))]
+        if ids:
+            conn.execute("UPDATE questions SET status = 'answered', answer = default_answer, auto = 1, "
+                         "closed_at = deadline WHERE status = 'pending' AND deadline <= ?", (now,))
+    for qid in ids:
+        wake(qid)
 
 
 @app.post("/questions", status_code=201)
 def create(q: NewQuestion, background: BackgroundTasks) -> dict:
-    qid, now = secrets.token_hex(4), time.time()
+    qid, now = q.id or secrets.token_hex(4), time.time()
     with db() as conn:
-        conn.execute(
-            "INSERT INTO questions (id, source, title, body, choices, re, recommended, urgent, status, created_at, "
-            "last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-            (qid, q.source, q.title, q.body, json.dumps(q.choices), q.re, q.recommended, q.urgent, now, now),
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO questions (id, source, title, body, choices, re, recommended, urgent, status, "
+            "created_at, last_seen, link, default_answer, deadline, session) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+            (qid, q.source, q.title, q.body, json.dumps(q.choices), q.re, q.recommended, q.urgent, now, now,
+             q.link, q.default_answer, now + q.deadline_in if q.deadline_in else None, q.session),
         )
+        if cur.rowcount:
+            conn.executemany(
+                "INSERT INTO attachments (id, question_id, name, mime, size, data) VALUES (?, ?, ?, ?, ?, ?)",
+                [(secrets.token_hex(8), qid, a.name, a.mime, len(raw), raw)
+                 for a in q.attachments for raw in [base64.b64decode(a.data)]])
     row = get_row(qid)
-    background.add_task(push.send, row)
+    if not cur.rowcount:  # the same request again, after its response got lost
+        if (row["source"], row["title"]) != (q.source, q.title):
+            raise HTTPException(409, f"another question already has the id {qid}")
+        return row
+    background.add_task(push.send, Push.question_payload(row), qid)
     return row
 
 
 @app.get("/questions")
 def list_questions(
-    status: str = Query(default="pending", pattern="^(pending|answered|cancelled|closed|all)$"),
+    status: str = Query(default="pending", pattern="^(pending|answered|dismissed|cancelled|closed|all)$"),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> list[dict]:
-    sql, args = "SELECT * FROM questions", []
+    expire_defaults()
+    sql, args = SELECT_Q, []
     if status == "closed":
-        sql += " WHERE status != 'pending'"
+        sql += " WHERE q.status != 'pending'"
     elif status != "all":
-        sql += " WHERE status = ?"
+        sql += " WHERE q.status = ?"
         args.append(status)
-    sql += " ORDER BY urgent DESC, created_at ASC" if status == "pending" else " ORDER BY created_at DESC"
+    sql += " ORDER BY q.urgent DESC, q.created_at ASC" if status == "pending" else " ORDER BY q.created_at DESC"
     sql += " LIMIT ?"
     args.append(limit)
     with db() as conn:
-        return [row_to_dict(r) for r in conn.execute(sql, args)]
+        return to_dicts(conn.execute(sql, args).fetchall())
 
 
-def seen_by_agent(qid: str) -> dict:
-    """Only the asking agent reads a single question, so each read is a sign of life, and a closed read is delivery."""
+def seen_by_agent(qid: str) -> tuple[dict, float | None]:
+    """Only the asking agent reads a single question, so each read is a sign of life, and a closed read is delivery.
+
+    An answer or a dismissal reaches the agent only after the undo window, so until then the agent sees the
+    question as pending. Returns the agent's view and the time the question can change by itself, if any.
+    """
+    expire_defaults()
     now = time.time()
     with db() as conn:
         conn.execute("UPDATE questions SET last_seen = ? WHERE id = ?", (now, qid))
         conn.execute("UPDATE questions SET delivered_at = ? WHERE id = ? AND status != 'pending' "
-                     "AND delivered_at IS NULL", (now, qid))
-    return get_row(qid)
+                     "AND delivered_at IS NULL AND (status = 'cancelled' OR auto = 1 OR closed_at <= ?)",
+                     (now, qid, now - UNDO_SECONDS))
+    q = get_row(qid)
+    if q["status"] == "pending":
+        return q, q["deadline"]
+    if q["delivered_at"] is None:  # in the undo window
+        return {**q, "status": "pending", "answer": None, "closed_at": None}, q["closed_at"] + UNDO_SECONDS
+    return q, None
 
 
 @app.get("/questions/{qid}")
 async def get_question(qid: str, wait: int = Query(default=0, ge=0, le=MAX_WAIT)) -> dict:
-    q = seen_by_agent(qid)
-    if q["status"] != "pending" or wait == 0:
-        return q
-    # No await between the check above and registering the event, so an answer cannot slip in between.
-    ev = waiters.setdefault(qid, asyncio.Event())
+    end = time.time() + wait
     listening[qid] = listening.get(qid, 0) + 1
     try:
-        await asyncio.wait_for(ev.wait(), timeout=wait)
-    except asyncio.TimeoutError:
-        pass
+        while True:
+            q, changes_at = seen_by_agent(qid)
+            now = time.time()
+            if q["status"] != "pending" or now >= end:
+                return q
+            # No await between the check above and registering the event, so an answer cannot slip in between.
+            ev = waiters.setdefault(qid, asyncio.Event())
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=max(0.05, min(end, changes_at or end) - now))
+            except asyncio.TimeoutError:
+                pass
     finally:
         listening[qid] -= 1
         if not listening[qid]:
             del listening[qid]
-    return seen_by_agent(qid)
 
 
 @app.post("/questions/{qid}/answer")
@@ -354,9 +514,51 @@ def answer(qid: str, a: Answer) -> dict:
     return close(qid, "answered", a.answer)
 
 
+@app.post("/questions/{qid}/dismiss")
+def dismiss(qid: str) -> dict:
+    """The user closes the question without an answer."""
+    return close(qid, "dismissed", None)
+
+
 @app.post("/questions/{qid}/cancel")
 def cancel(qid: str) -> dict:
+    """The agent withdraws its own question."""
     return close(qid, "cancelled", None)
+
+
+@app.post("/questions/{qid}/undo")
+def undo(qid: str) -> dict:
+    """Takes back an answer or a dismissal that the agent has not received. It also turns off the deadline."""
+    with db() as conn:
+        cur = conn.execute("UPDATE questions SET status = 'pending', answer = NULL, closed_at = NULL, auto = 0, "
+                           "deadline = NULL WHERE id = ? AND status IN ('answered', 'dismissed') "
+                           "AND delivered_at IS NULL", (qid,))
+    if cur.rowcount == 0:
+        q = get_row(qid)
+        raise HTTPException(409, "the agent already received the answer" if q["delivered_at"]
+                            else f"question {qid} is {q['status']}")
+    return get_row(qid)
+
+
+@app.post("/questions/{qid}/clear-deadline")
+def clear_deadline(qid: str) -> dict:
+    """The question waits for the user, and its default answer does not apply."""
+    with db() as conn:
+        cur = conn.execute("UPDATE questions SET deadline = NULL WHERE id = ? AND status = 'pending'", (qid,))
+    if cur.rowcount == 0:
+        raise HTTPException(409, f"question {qid} is already {get_row(qid)['status']}")
+    return get_row(qid)
+
+
+@app.get("/attachments/{aid}")
+def attachment(aid: str) -> Response:
+    with db() as conn:
+        a = conn.execute("SELECT name, mime, data FROM attachments WHERE id = ?", (aid,)).fetchone()
+    if a is None:
+        raise HTTPException(404, f"no attachment with id {aid}")
+    return Response(a["data"], media_type=a["mime"], headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(a['name'])}",
+        "X-Content-Type-Options": "nosniff"})
 
 
 @app.post("/devices", status_code=204)
@@ -366,33 +568,90 @@ def register_device(d: Device) -> None:
                      (d.token, d.sandbox, time.time()))
 
 
+def update_dict(row: sqlite3.Row) -> dict:
+    return {**dict(row), "notify": bool(row["notify"])}
+
+
 @app.post("/updates", status_code=201)
-def create_update(u: NewUpdate) -> dict:
-    uid = secrets.token_hex(4)
+def create_update(u: NewUpdate, background: BackgroundTasks) -> dict:
+    uid = u.id or secrets.token_hex(4)
     with db() as conn:
-        conn.execute(
-            "INSERT INTO updates (id, source, title, body, created_at) VALUES (?, ?, ?, ?, ?)",
-            (uid, u.source, u.title, u.body, time.time()),
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO updates (id, source, title, body, notify, link, session, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (uid, u.source, u.title, u.body, u.notify, u.link, u.session, time.time()),
         )
-        return dict(conn.execute("SELECT * FROM updates WHERE id = ?", (uid,)).fetchone())
+        row = update_dict(conn.execute("SELECT * FROM updates WHERE id = ?", (uid,)).fetchone())
+    if not cur.rowcount:  # the same request again, after its response got lost
+        if (row["source"], row["title"]) != (u.source, u.title):
+            raise HTTPException(409, f"another update already has the id {uid}")
+        return row
+    if u.notify:
+        background.add_task(push.send, Push.update_payload(row), uid)
+    return row
 
 
 @app.get("/updates")
 def list_updates(
     source: str | None = Query(default=None, max_length=200),
+    notify: bool | None = None,
     limit: int = Query(default=500, ge=1, le=5000),
 ) -> list[dict]:
-    sql, args = "SELECT * FROM updates", []
+    where, args = [], []
     if source:
-        sql += " WHERE source = ?"
+        where.append("source = ?")
         args.append(source)
-    sql += " ORDER BY created_at DESC LIMIT ?"
-    args.append(limit)
+    if notify is not None:
+        where.append("notify = ?")
+        args.append(notify)
+    sql = "SELECT * FROM updates" + (" WHERE " + " AND ".join(where) if where else "")
     with db() as conn:
-        return [dict(r) for r in conn.execute(sql, args)]
+        return [update_dict(r) for r in conn.execute(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
+
+
+@app.post("/messages", status_code=201)
+def create_message(m: NewMessage) -> dict:
+    """A message from the user to an agent. The agent gets it the next time it calls `ask`."""
+    mid = secrets.token_hex(4)
+    with db() as conn:
+        conn.execute("INSERT INTO messages (id, source, body, created_at) VALUES (?, ?, ?, ?)",
+                     (mid, m.source, m.body, time.time()))
+        return dict(conn.execute("SELECT * FROM messages WHERE id = ?", (mid,)).fetchone())
+
+
+@app.get("/messages")
+def list_messages(
+    source: str | None = Query(default=None, max_length=200),
+    session: str | None = Query(default=None, max_length=200),
+    unread: bool = False,
+    limit: int = Query(default=500, ge=1, le=5000),
+) -> list[dict]:
+    """Messages, newest first. `session` selects the messages to every source that this session used."""
+    where, args = [], []
+    if source:
+        where.append("source = ?")
+        args.append(source)
+    if session:
+        where.append("source IN (SELECT source FROM questions WHERE session = ? "
+                     "UNION SELECT source FROM updates WHERE session = ?)")
+        args += [session, session]
+    if unread:
+        where.append("read_at IS NULL")
+    sql = "SELECT * FROM messages" + (" WHERE " + " AND ".join(where) if where else "")
+    with db() as conn:
+        return [dict(r) for r in conn.execute(sql + " ORDER BY created_at DESC LIMIT ?", [*args, limit])]
+
+
+@app.post("/messages/read", status_code=204)
+def read_messages(r: ReadMessages) -> None:
+    """The agent got these messages. A separate call, so a lost response cannot lose a message."""
+    with db() as conn:
+        conn.executemany("UPDATE messages SET read_at = ? WHERE id = ? AND read_at IS NULL",
+                         [(time.time(), mid) for mid in r.ids])
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host=HOST, port=PORT, log_level="warning")
+    # Do not wait for open long-polls on shutdown: they can last 50 s, and every client retries.
+    uvicorn.run(app, host=HOST, port=PORT, log_level="warning", timeout_graceful_shutdown=1)

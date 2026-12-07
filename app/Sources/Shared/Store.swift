@@ -19,11 +19,25 @@ struct Question: Codable, Identifiable, Equatable {
     let lastSeen: Double?
     let deliveredAt: Double?
     let agentWaiting: Bool
+    // Optional, so the app still works with a server from before these fields.
+    let link: String?
+    let deadline: Double?
+    let defaultAnswer: String?
+    let auto: Bool?
+    let reTitle: String?
+    let reAnswer: String?
+    let undoUntil: Double?
+    let attachments: [Attachment]?
 
     var created: Date { Date(timeIntervalSince1970: createdAt) }
     var closed: Date? { closedAt.map { Date(timeIntervalSince1970: $0) } }
     var seen: Date { Date(timeIntervalSince1970: lastSeen ?? createdAt) }
     var delivered: Date? { deliveredAt.map { Date(timeIntervalSince1970: $0) } }
+    var deadlineDate: Date? { deadline.map { Date(timeIntervalSince1970: $0) } }
+    var linkURL: URL? { link.flatMap(URL.init(string:)) }
+    var files: [Attachment] { attachments ?? [] }
+    /// The user can take back the answer or the dismissal until the agent receives it.
+    var undoable: Bool { (status == "answered" || status == "dismissed") && deliveredAt == nil }
 
     /// Pending, nobody is waiting for it, and the agent has been gone for over an hour.
     var isStale: Bool { status == "pending" && !agentWaiting && seen.timeIntervalSinceNow < -3600 }
@@ -33,17 +47,45 @@ struct Question: Codable, Identifiable, Equatable {
     }
 }
 
+struct Attachment: Codable, Identifiable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let mime: String
+    let size: Int
+
+    var isImage: Bool { mime.hasPrefix("image/") }
+    var isText: Bool { mime.hasPrefix("text/") || mime == "application/json" }
+}
+
 struct Update: Codable, Identifiable, Equatable {
     let id: String
     let source: String
     let title: String
     let body: String
     let createdAt: Double
+    let notify: Bool?
+    let link: String?
+
+    var created: Date { Date(timeIntervalSince1970: createdAt) }
+    var linkURL: URL? { link.flatMap(URL.init(string:)) }
+
+    func matches(_ search: String) -> Bool {
+        search.isEmpty || [title, body, source].contains { $0.localizedCaseInsensitiveContains(search) }
+    }
+}
+
+/// A message from the user to an agent. The agent gets it the next time it runs `ask`.
+struct Message: Codable, Identifiable, Equatable {
+    let id: String
+    let source: String
+    let body: String
+    let createdAt: Double
+    let readAt: Double?
 
     var created: Date { Date(timeIntervalSince1970: createdAt) }
 
     func matches(_ search: String) -> Bool {
-        search.isEmpty || [title, body, source].contains { $0.localizedCaseInsensitiveContains(search) }
+        search.isEmpty || [body, source].contains { $0.localizedCaseInsensitiveContains(search) }
     }
 }
 
@@ -123,6 +165,8 @@ final class Store {
     var search = ""
     var updates: [Update] = []
     var allQuestions: [Question] = []  // for the timeline
+    var messages: [Message] = []  // for the timeline
+    var lastClosed: Question?  // the question you just answered or dismissed, for the Undo bar
     #if os(iOS)
     var pushToken: String?
     private var registeredPush: String?  // "<server>|<token>" last sent to the server
@@ -135,6 +179,9 @@ final class Store {
     var openMain: (() -> Void)?
 
     private var loaded = false
+    #if os(macOS)
+    private var alertedUpdates: Set<String>?  // nil until the first load, so old updates do not alert
+    #endif
     private let decoder: JSONDecoder = {
         let d = JSONDecoder()
         d.keyDecodingStrategy = .convertFromSnakeCase
@@ -207,6 +254,7 @@ final class Store {
             Notifier.syncCategories(fresh)
             if selected == nil { selection = pending.first?.id }
             if pairing == nil { pairing = try? await fetch("pairing") }
+            await alertNewUpdates()
             #endif
             loaded = true
             if tab == .history {
@@ -220,6 +268,8 @@ final class Store {
                 let q: [Question] = try await fetch("questions", [
                     URLQueryItem(name: "status", value: "all"), URLQueryItem(name: "limit", value: "1000")])
                 if q != allQuestions { allQuestions = q }
+                let m: [Message] = (try? await fetch("messages", [URLQueryItem(name: "limit", value: "1000")])) ?? []
+                if m != messages { messages = m }
             }
             #if os(iOS)
             await registerPushIfNeeded()
@@ -227,6 +277,7 @@ final class Store {
             let open = Set(pending.map(\.id))
             let center = UNUserNotificationCenter.current()
             let stale = await center.deliveredNotifications()
+                .filter { $0.request.content.userInfo["kind"] as? String != "update" }
                 .filter { !open.contains($0.request.content.userInfo["id"] as? String ?? "") }
                 .map(\.request.identifier)
             if !stale.isEmpty { center.removeDeliveredNotifications(withIdentifiers: stale) }
@@ -242,14 +293,65 @@ final class Store {
     }
 
     func dismiss(_ id: String) async {
-        await close(id, path: "cancel", body: nil)
+        await close(id, path: "dismiss", body: nil)
     }
 
     func dismissStale() async {
         for q in pending where q.isStale {
-            await close(q.id, path: "cancel", body: nil)
+            await close(q.id, path: "dismiss", body: nil)
         }
     }
+
+    /// Takes back an answer or a dismissal. The question returns to Pending.
+    func undo(_ id: String) async {
+        await post("questions/\(id)/undo")
+        if lastClosed?.id == id { lastClosed = nil }
+        selection = id
+        tab = .pending
+    }
+
+    /// The question waits for you, and its default answer does not apply.
+    func clearDeadline(_ id: String) async {
+        await post("questions/\(id)/clear-deadline")
+    }
+
+    func sendMessage(to source: String, _ text: String) async -> Bool {
+        await post("messages", body: ["source": source, "body": text])
+    }
+
+    @discardableResult
+    private func post(_ path: String, body: [String: String]? = nil) async -> Bool {
+        defer { Task { await refresh() } }
+        do {
+            _ = try await send(try request(path, method: "POST", body: body))
+            lastError = nil
+            return true
+        } catch {
+            lastError = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Downloads an attachment once into the temporary folder, under its own name, so it can be opened or shared.
+    func file(for a: Attachment) async throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "agent-ask/\(a.id)")
+        let url = dir.appending(path: a.name.replacingOccurrences(of: "/", with: "_"))
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let data = try await send(try request("attachments/\(a.id)"))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try data.write(to: url)
+        return url
+    }
+
+    #if os(macOS)
+    /// Updates posted with `ask --update --notify` alert on the Mac. The iPhone gets them as push alerts.
+    private func alertNewUpdates() async {
+        guard let fresh: [Update] = try? await fetch("updates", [
+            URLQueryItem(name: "notify", value: "true"), URLQueryItem(name: "limit", value: "20")]) else { return }
+        if let seen = alertedUpdates { fresh.filter { !seen.contains($0.id) }.forEach(Notifier.post) }
+        alertedUpdates = (alertedUpdates ?? []).union(fresh.map(\.id))
+    }
+    #endif
 
     #if os(iOS)
     private func registerPushIfNeeded() async {
@@ -272,7 +374,8 @@ final class Store {
 
     private func close(_ id: String, path: String, body: [String: String]?) async {
         do {
-            _ = try await send(try request("questions/\(id)/\(path)", method: "POST", body: body))
+            let data = try await send(try request("questions/\(id)/\(path)", method: "POST", body: body))
+            lastClosed = try? decoder.decode(Question.self, from: data)
             lastError = nil
             drafts[id] = nil
             if selection == id {
